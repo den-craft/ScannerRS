@@ -276,6 +276,50 @@ impl Graphics {
         }
     }
 
+    pub fn faded_text(&mut self, s: &str, r: Rect, full_width: f32, style: Text, value: Color) {
+        let Ok(format) = self.format(style).cloned() else {
+            return;
+        };
+        let units: Vec<_> = s.encode_utf16().collect();
+        let ink = color(value);
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: ink,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F { a: 0.0, ..ink },
+            },
+        ];
+        let gradient = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: point(r.right() - (r.w * 0.38).min(24.0), r.y),
+            endPoint: point(r.right(), r.y),
+        };
+        unsafe {
+            let Ok(brush) = self
+                .target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .and_then(|stops| {
+                    self.target
+                        .CreateLinearGradientBrush(&gradient, None, &stops)
+                })
+            else {
+                return;
+            };
+            self.clip(r);
+            self.target.DrawText(
+                &units,
+                &format,
+                &rect(Rect::new(r.x, r.y, full_width, r.h)),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.unclip();
+        }
+    }
+
     pub fn measure(&mut self, s: &str, style: Text) -> f32 {
         let Ok(format) = self.format(style).cloned() else {
             return s.chars().count() as f32 * 8.0;
@@ -299,7 +343,9 @@ impl Graphics {
                 .writer
                 .CreateTextLayout(&units, &format, r.w, r.h)
                 .ok()?;
-            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WHOLE_WORD).ok()?;
+            layout
+                .SetWordWrapping(DWRITE_WORD_WRAPPING_WHOLE_WORD)
+                .ok()?;
             layout.SetTrimming(&DWRITE_TRIMMING::default(), None).ok()?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics).ok()?;

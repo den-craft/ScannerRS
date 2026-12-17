@@ -34,6 +34,7 @@ struct Theme {
     text: Color,
     muted: Color,
     accent: Color,
+    used_space: Color,
     selected: Color,
     danger: Color,
 }
@@ -52,6 +53,7 @@ impl Theme {
                 text: 0x1c2838,
                 muted: 0x485c71,
                 accent: 0x007e6f,
+                used_space: 0x007e6f,
                 selected: 0xccebe7,
                 danger: 0xa42b32,
             }
@@ -67,6 +69,7 @@ impl Theme {
                 text: 0xf1f4f8,
                 muted: 0xa9b4c1,
                 accent: 0x51e4cc,
+                used_space: 0x25d7bc,
                 selected: 0x1a4543,
                 danger: 0xffaaa6,
             }
@@ -85,6 +88,7 @@ enum LabelText {
     Single {
         caption: String,
         size: Option<String>,
+        fade_width: Option<f32>,
     },
     Wrapped(IDWriteTextLayout),
 }
@@ -144,6 +148,8 @@ pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
     status(app, g, theme);
     if let Some(menu) = &app.menu {
         draw_menu(app, g, theme, menu);
+    } else {
+        draw_button_tooltip(app, g, theme);
     }
     g.outline(
         Rect::new(0.5, 0.5, app.width - 1.0, app.height - 1.0),
@@ -154,7 +160,72 @@ pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
 }
 
 fn add_hit(app: &mut App, rect: Rect, action: Action) {
-    app.hits.push(Hit { rect, action });
+    let tooltip = match action {
+        Action::Back => app.t("Назад", "Go back"),
+        Action::Up => app.t("На уровень выше", "Go up one level"),
+        Action::Refresh => app.t("Пересканировать (F5)", "Rescan (F5)"),
+        Action::Summary => app.t("Открыть обзор дисков", "Open drive overview"),
+        Action::Drive(_) => app.t("Сканировать диск", "Scan drive"),
+        Action::Pick => app.t("Выбрать папку для сканирования", "Choose a folder to scan"),
+        Action::Programs => app.t("Открыть список программ", "Open installed programs"),
+        Action::Bin => app.t("Открыть корзину", "Open Recycle Bin"),
+        Action::Settings => app.t("Настройки", "Settings"),
+        Action::Min => app.t("Свернуть окно", "Minimize window"),
+        Action::Max => app.t(
+            "Развернуть или восстановить окно",
+            "Maximize or restore window",
+        ),
+        Action::Close => app.t("Закрыть окно", "Close window"),
+        Action::Minus => app.t("Уменьшить масштаб", "Zoom out"),
+        Action::Plus => app.t("Увеличить масштаб", "Zoom in"),
+        Action::Fit => app.t("Сбросить масштаб до 100%", "Reset zoom to 100%"),
+        Action::TogglePanel => app.t(
+            "Показать или скрыть крупные файлы",
+            "Show or hide largest files",
+        ),
+        Action::Page(step) if step < 0 => app.t("Предыдущая страница", "Previous page"),
+        Action::Page(_) => app.t("Следующая страница", "Next page"),
+        _ => {
+            app.hits.push(Hit {
+                rect,
+                action,
+                tooltip: None,
+            });
+            return;
+        }
+    };
+    app.hits.push(Hit {
+        rect,
+        action,
+        tooltip: Some(tooltip),
+    });
+}
+
+fn draw_button_tooltip(app: &App, g: &mut Graphics, theme: Theme) {
+    let Some(hit) = app
+        .hovered_button()
+        .filter(|hit| Some(hit.rect) == app.tooltip)
+    else {
+        return;
+    };
+    let Some(text) = hit.tooltip else {
+        return;
+    };
+    let style = Text::normal(13);
+    let width = (g.measure(text, style) + 20.0).min(app.width - 12.0);
+    let height = 28.0;
+    let right_limit = (app.width - width - 6.0).max(6.0);
+    let x = (hit.rect.center().0 - width * 0.5).clamp(6.0, right_limit);
+    let below = hit.rect.bottom() + 6.0;
+    let y = if below + height <= app.height - 6.0 {
+        below
+    } else {
+        hit.rect.y - height - 6.0
+    };
+    let rect = Rect::new(x, y, width, height);
+    g.round(rect, 6.0, theme.panel);
+    g.outline(rect, 6.0, theme.border);
+    g.text(text, rect.inset(6.0), style.center(), theme.text);
 }
 
 fn button(app: &mut App, g: &mut Graphics, theme: Theme, rect: Rect, icon: &str, action: Action) {
@@ -386,7 +457,7 @@ fn sidebar(app: &mut App, g: &mut Graphics, t: Theme) {
             g.round(
                 Rect::new(meter.x, meter.y, meter.w * ratio, meter.h),
                 3.5,
-                if app.light { t.accent } else { 0x25d7bc },
+                t.used_space,
             );
         }
         let line = if d.total > 0 {
@@ -485,6 +556,7 @@ fn sector_color(app: &App, sector: &Sector, theme: Theme) -> Color {
 
 fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
     let (cx, cy, radius) = app.camera.geometry(app.chart);
+    let scanning = app.is_rebuilding_chart();
     g.clip(app.chart);
     if app.shapes.len() != app.sectors.len() {
         app.shapes = app
@@ -527,6 +599,14 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
         } else {
             color
         };
+        let color = if scanning {
+            let r = (color >> 16) & 255;
+            let g = (color >> 8) & 255;
+            let b = color & 255;
+            ((2126 * r + 7152 * g + 722 * b + 5000) / 10000) * 0x010101
+        } else {
+            color
+        };
         if let Some(shape) = &app.shapes[i] {
             g.shape(shape, color);
         }
@@ -538,36 +618,48 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
         match &label.text {
             LabelText::Single {
                 caption,
-                size: None,
-            } => g.text(caption, label.rect, style, fg),
-            LabelText::Single {
-                caption,
-                size: Some(size),
+                size,
+                fade_width,
             } => {
                 let mut row = label.rect;
-                row.h *= 0.5;
-                g.text(caption, row, style, fg);
-                row.y += row.h;
-                g.text(
-                    size,
-                    row,
-                    Text::strong(label.font.saturating_sub(1)).center(),
-                    fg,
-                );
+                if size.is_some() {
+                    row.h *= 0.5;
+                }
+                if let Some(full_width) = fade_width {
+                    let visible = Rect::new(row.x + 4.0, row.y, row.w - 8.0, row.h);
+                    g.faded_text(caption, visible, *full_width, Text::strong(label.font), fg);
+                } else {
+                    g.text(caption, row, style, fg);
+                }
+                if let Some(size) = size {
+                    row.y += row.h;
+                    g.text(
+                        size,
+                        row,
+                        Text::strong(label.font.saturating_sub(1)).center(),
+                        fg,
+                    );
+                }
             }
             LabelText::Wrapped(layout) => {
                 g.draw_text_layout(layout, wrapped_text_rect(label.rect), fg);
             }
         }
     }
+    let center = radius * CENTER;
+    if scanning {
+        draw_scan_center(app, g, t, (cx, cy), center);
+        g.unclip();
+        return;
+    }
     let tree = app.chart_tree().unwrap();
-    let node = tree.folder(app.focus);
-    let primary = if app.focus == 0 {
-        app.drive().filter(|d| d.total > 0)
+    let focus = app.chart_focus();
+    let node = tree.folder(focus);
+    let primary = if focus == 0 {
+        app.drive().filter(|d| d.root == tree.root && d.total > 0)
     } else {
         None
     };
-    let center = radius * CENTER;
     g.circle(cx, cy, center - 0.5, t.background);
     if app.sectors.is_empty() {
         g.outline(
@@ -600,7 +692,7 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
             disk::size(d.total, app.ru)
         )
     } else {
-        tree.name(app.focus)
+        tree.name(focus)
     };
     g.text(
         &fraction,
@@ -693,7 +785,8 @@ fn labels(app: &App, g: &mut Graphics, cx: f32, cy: f32, radius: f32) -> Vec<Lab
         };
         let line = f32::from(font) + 3.0;
         let style = Text::strong(font).center();
-        let width = (g.measure(&caption, style) + 9.0).max(MIN_LABEL_WIDTH);
+        let caption_width = g.measure(&caption, style);
+        let width = (caption_width + 9.0).max(MIN_LABEL_WIDTH);
         let angle = (sector.a + sector.b) * 0.5;
         let centers = [0.50, 0.56, 0.62, 0.68, 0.44, 0.38].map(|position| {
             let (dx, dy) = chart::polar(
@@ -776,6 +869,7 @@ fn labels(app: &App, g: &mut Graphics, cx: f32, cy: f32, radius: f32) -> Vec<Lab
                 LabelText::Single {
                     caption,
                     size: if show_size { size } else { None },
+                    fade_width: (caption_width > rect.w - 8.0).then_some(caption_width + 9.0),
                 },
             ))
         });
@@ -821,50 +915,78 @@ fn overlap(a: Rect, b: Rect) -> bool {
     a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
-fn scan_screen(app: &App, g: &mut Graphics, t: Theme) {
-    let (cx, cy) = app.chart.center();
-    let width = app.chart.w.min(440.0);
-    let usage = app
-        .pending
-        .as_ref()
-        .and_then(|path| app.drives.iter().find(|drive| &drive.root == path))
-        .map_or(0, |drive| drive.total.saturating_sub(drive.free));
-    if usage > 0 {
-        let fraction = (app.progress.bytes as f64 / usage as f64).clamp(0.0, 1.0) as f32;
-        let radius = (app.chart.h * 0.32).clamp(88.0, 201.0);
-        let start = chart::START;
-        let end = start + std::f32::consts::TAU - 0.006;
-        let radii = (radius - 3.0, radius);
-        if let Ok(track) = g.wedge((cx, cy), radii, (start, end)) {
-            g.shape(&track, t.border);
-        }
-        if fraction > 0.001
-            && let Ok(progress) =
-                g.wedge((cx, cy), radii, (start, start + (end - start) * fraction))
-        {
-            g.shape(&progress, t.accent);
-        }
+fn draw_scan_center(app: &App, g: &mut Graphics, t: Theme, center: (f32, f32), radius: f32) {
+    let (cx, cy) = center;
+    let outer = radius * 0.9;
+    let inner = outer - (radius * 0.08).clamp(2.0, 6.0).min(outer * 0.3);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let span = std::f32::consts::TAU - 0.006;
+    let fraction = app.scan_fraction();
+    g.circle(cx, cy, radius, t.background);
+    if let Ok(track) = g.wedge(center, (inner, outer), (start, start + span)) {
+        g.shape(&track, t.border);
     }
+    if let Some(fraction) = fraction
+        && fraction > 0.0
+        && let Ok(arc) = g.wedge(center, (inner, outer), (start, start + span * fraction))
+    {
+        g.shape(&arc, t.used_space);
+    }
+
+    // Both text rows fit inside a square inscribed in the ring, with padding.
+    let side = inner * 1.26;
+    let x = cx - side * 0.5;
+    let headline = fraction.map_or_else(
+        || disk::size(app.progress.bytes, app.ru),
+        |fraction| format!("{:.0}%", fraction * 100.0),
+    );
     let title = if app.control.paused.load(Relaxed) {
-        app.t("Сканирование приостановлено", "Scan paused")
+        app.t("Пауза", "Paused")
     } else {
         app.t("Сканирование", "Scanning")
     };
-    g.icon("drive", cx, cy - 54.0, t.accent);
-    g.text(
-        title,
-        Rect::new(cx - width / 2.0, cy - 33.0, width, 43.0),
-        Text::strong(28).center(),
-        t.text,
-    );
+    let title_style = Text::normal((side * 0.16).clamp(9.0, 15.0) as u16).center();
+    let show_title = g.measure(title, title_style) + 2.0 <= side;
+    let headline_row = if show_title {
+        Rect::new(x, cy - side * 0.5, side, side * 0.62)
+    } else {
+        Rect::new(x, cy - side * 0.5, side, side)
+    };
+    let mut digits = (side * 0.38).clamp(12.0, 44.0) as u16;
+    while digits > 9 && g.measure(&headline, Text::strong(digits)) + 2.0 > side {
+        digits -= 1;
+    }
+    if side >= 14.0 {
+        g.text(
+            &headline,
+            headline_row,
+            Text::strong(digits).center(),
+            t.text,
+        );
+    }
+    if show_title {
+        g.text(
+            title,
+            Rect::new(x, cy + side * 0.12, side, side * 0.32),
+            title_style,
+            t.muted,
+        );
+    }
+}
+
+fn scan_screen(app: &App, g: &mut Graphics, t: Theme) {
+    let (cx, cy, radius) = app.camera.geometry(app.chart);
+    let center = radius * CENTER;
+    let width = app.chart.w.min(440.0);
+    g.clip(app.chart);
+    draw_scan_center(app, g, t, (cx, cy), center);
     g.text(
         &format!(
-            "{}  ·  {} {}",
-            disk::size(app.progress.bytes, app.ru),
+            "{} {}",
             disk::number(app.progress.files),
             app.t("файлов", "files")
         ),
-        Rect::new(cx - width / 2.0, cy + 14.0, width, 25.0),
+        Rect::new(cx - width / 2.0, cy + center + 10.0, width, 25.0),
         Text::normal(15).center(),
         t.muted,
     );
@@ -875,10 +997,11 @@ fn scan_screen(app: &App, g: &mut Graphics, t: Theme) {
     };
     g.text(
         &path.display().to_string(),
-        Rect::new(cx - width / 2.0, cy + 40.0, width, 23.0),
+        Rect::new(cx - width / 2.0, cy + center + 35.0, width, 23.0),
         Text::normal(13).center(),
         t.muted,
     );
+    g.unclip();
 }
 
 fn overview(app: &mut App, g: &mut Graphics, t: Theme) {
@@ -1080,6 +1203,7 @@ fn draw_panel(app: &mut App, g: &mut Graphics, t: Theme, panel: Panel) {
         );
         app.hits.push(Hit {
             rect,
+            tooltip: None,
             action: if row.folder {
                 Action::Enter(row.path.clone())
             } else {

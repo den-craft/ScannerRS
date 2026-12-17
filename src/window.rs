@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -69,6 +70,7 @@ pub enum Action {
 pub struct Hit {
     pub rect: Rect,
     pub action: Action,
+    pub tooltip: Option<&'static str>,
 }
 pub struct MenuItem {
     pub text: String,
@@ -119,6 +121,7 @@ pub struct App {
     pub excluded: HashSet<PathBuf>,
     pub tree: Option<Tree>,
     preview: Option<Tree>,
+    rebuilding_chart: bool,
     pub focus: u32,
     local_files: Vec<File>,
     back: Vec<Location>,
@@ -132,6 +135,7 @@ pub struct App {
     pub hover_sector: Option<usize>,
     pub mouse: (f32, f32),
     pub hits: Vec<Hit>,
+    pub tooltip: Option<Rect>,
     pub menu: Option<Menu>,
     pub panel: Option<Panel>,
     pub rows: Vec<Row>,
@@ -155,6 +159,13 @@ pub struct App {
     resize_region: (i32, i32, bool),
     press: Option<(f32, f32)>,
     dragged: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Open,
+    Compare,
+    Refresh,
 }
 
 enum Job {
@@ -395,6 +406,7 @@ impl App {
             focus: 0,
             local_files: Vec::new(),
             preview: None,
+            rebuilding_chart: false,
             back: Vec::new(),
             forward: Vec::new(),
             hidden: HashSet::new(),
@@ -406,6 +418,7 @@ impl App {
             hover_sector: None,
             mouse: (-1.0, -1.0),
             hits: Vec::new(),
+            tooltip: None,
             menu: None,
             panel: None,
             rows: Vec::new(),
@@ -442,6 +455,17 @@ impl App {
         }
     }
 
+    pub fn hovered_button(&self) -> Option<&Hit> {
+        if self.menu.is_some() || self.press.is_some() {
+            return None;
+        }
+        self.hits
+            .iter()
+            .rev()
+            .find(|hit| hit.rect.contains(self.mouse.0, self.mouse.1))
+            .filter(|hit| hit.tooltip.is_some())
+    }
+
     fn ready(&mut self) {
         let progress = self.shared_progress.lock().unwrap().take();
         if let Some(update) = progress
@@ -449,7 +473,9 @@ impl App {
             && self.control.generation.load(Relaxed) == update.id
         {
             self.progress = update.progress;
-            if let Some(preview) = update.preview {
+            if self.rebuilding_chart
+                && let Some(preview) = update.preview
+            {
                 self.preview = Some(preview);
                 self.rebuild();
             }
@@ -474,6 +500,7 @@ impl App {
                 Event::Scanned(id, tree, drive) if id == self.control.generation.load(Relaxed) => {
                     self.pending = None;
                     self.preview = None;
+                    self.rebuilding_chart = false;
                     if let Some(drive) = drive
                         && let Some(current) =
                             self.drives.iter_mut().find(|item| item.root == drive.root)
@@ -526,7 +553,7 @@ impl App {
                             .find(|p| p.starts_with(&tree.root) && p.is_dir())
                             .unwrap_or(&tree.root)
                             .to_owned();
-                        self.begin_scan(parent, true);
+                        self.begin_scan(parent, ScanMode::Compare);
                     }
                 }
                 _ => {}
@@ -600,7 +627,7 @@ impl App {
         let target = Location::Folder(path.clone());
         if self.location() == target {
             if self.pending.is_none() {
-                self.begin_scan(path, true);
+                self.begin_scan(path, ScanMode::Compare);
             }
         } else {
             self.visit(target);
@@ -660,6 +687,10 @@ impl App {
         self.camera = Camera::default();
         self.status_override.clear();
         if let Some(id) = self.tree.as_ref().and_then(|tree| tree.locate(&path)) {
+            if self.pending.as_ref() != Some(&path) {
+                self.rebuilding_chart = false;
+                self.preview = None;
+            }
             self.focus = id;
             if self.pending.is_none() {
                 self.request_details();
@@ -667,20 +698,20 @@ impl App {
         } else {
             self.tree = None;
             self.focus = 0;
-            self.begin_scan(path, false);
+            self.begin_scan(path, ScanMode::Open);
         }
         self.rebuild();
         self.refresh_rows();
     }
 
-    fn begin_scan(&mut self, path: PathBuf, compare: bool) {
+    fn begin_scan(&mut self, path: PathBuf, mode: ScanMode) {
         self.control.paused.store(false, Relaxed);
         let generation = self.control.generation.fetch_add(1, Relaxed) + 1;
         self.status_override.clear();
         self.progress = Progress::default();
-        if self.preview.take().is_some() {
-            self.rebuild();
-        }
+        self.preview = None;
+        self.rebuilding_chart = mode == ScanMode::Refresh || self.tree.is_none();
+        let compare = mode != ScanMode::Open;
         self.previous.clear();
         self.comparison_root = None;
         if !compare {
@@ -705,8 +736,9 @@ impl App {
             id: generation,
             path,
             drive,
-            preview: self.tree.is_none(),
+            preview: self.rebuilding_chart,
         });
+        self.rebuild();
         self.invalidate();
     }
 
@@ -714,7 +746,8 @@ impl App {
         self.control.generation.fetch_add(1, Relaxed);
         self.control.paused.store(false, Relaxed);
         self.pending = None;
-        if self.preview.take().is_some() {
+        self.preview = None;
+        if std::mem::take(&mut self.rebuilding_chart) {
             self.rebuild();
         }
         self.previous.clear();
@@ -731,13 +764,41 @@ impl App {
             .chart_tree()
             .map(|tree| {
                 let (_, _, radius) = self.camera.geometry(self.chart);
-                chart::build(tree, self.focus, &self.local_files, &self.hidden, radius)
+                let files = if self.rebuilding_chart {
+                    &[]
+                } else {
+                    self.local_files.as_slice()
+                };
+                chart::build(tree, self.chart_focus(), files, &self.hidden, radius)
             })
             .unwrap_or_default();
     }
 
     pub fn chart_tree(&self) -> Option<&Tree> {
-        self.tree.as_ref().or(self.preview.as_ref())
+        if self.rebuilding_chart {
+            self.preview.as_ref()
+        } else {
+            self.tree.as_ref()
+        }
+    }
+
+    pub fn chart_focus(&self) -> u32 {
+        if self.rebuilding_chart { 0 } else { self.focus }
+    }
+
+    pub fn is_rebuilding_chart(&self) -> bool {
+        self.rebuilding_chart
+    }
+
+    pub fn scan_fraction(&self) -> Option<f32> {
+        let path = self.pending.as_ref()?;
+        let total = self
+            .drives
+            .iter()
+            .find(|drive| &drive.root == path)
+            .map(|drive| drive.total.saturating_sub(drive.free))
+            .or_else(|| self.previous.get(path).copied())?;
+        (total > 0).then(|| (self.progress.bytes as f64 / total as f64).min(0.99) as f32)
     }
 
     pub fn entry_path(&self, entry: Entry) -> Option<PathBuf> {
@@ -1032,7 +1093,7 @@ impl App {
         match shell::delete(self.hwnd, &path, recycle) {
             Ok(true) => {
                 if let Some(parent) = path.parent() {
-                    self.begin_scan(parent.to_owned(), true);
+                    self.begin_scan(parent.to_owned(), ScanMode::Compare);
                 }
             }
             result => self.error(result),
@@ -1130,7 +1191,8 @@ impl App {
             }
             Refresh => {
                 if let Some(path) = self.path().or_else(|| self.pending.clone()) {
-                    self.begin_scan(path, true);
+                    self.camera = Camera::default();
+                    self.begin_scan(path, ScanMode::Refresh);
                 }
             }
             Pick => {
@@ -1168,7 +1230,7 @@ impl App {
                 if result.is_ok()
                     && let Some(root) = self.tree.as_ref().map(|tree| tree.root.clone())
                 {
-                    self.begin_scan(root, true);
+                    self.begin_scan(root, ScanMode::Compare);
                 }
                 self.error(result);
             }
@@ -1214,7 +1276,7 @@ impl App {
                 }
                 self.rebuild();
             }
-            Rescan(path) => self.begin_scan(path, true),
+            Rescan(path) => self.begin_scan(path, ScanMode::Compare),
             Open(path) => self.error(shell::launch(self.hwnd, "open", &path, "", false)),
             Reveal(path) => self.error(shell::reveal(self.hwnd, &path)),
             Copy(path) => match shell::copy(self.hwnd, &path) {
@@ -1292,7 +1354,7 @@ impl App {
             return;
         }
         self.search = false;
-        if self.preview.is_some() {
+        if self.rebuilding_chart {
             self.invalidate();
             return;
         }
@@ -1360,7 +1422,7 @@ impl App {
                 ),
                 _ => {}
             }
-        } else if self.preview.is_some() {
+        } else if self.rebuilding_chart {
             return;
         } else if let Some(index) = self.camera.locate(&self.sectors, self.chart, x, y) {
             if let Some(path) = self.entry_path(self.sectors[index].entry) {
@@ -1706,6 +1768,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                if app.tooltip.take().is_some() {
+                    app.invalidate();
+                }
                 app.press = Some(app.point(l));
                 app.mouse = app.point(l);
                 app.dragged = false;
@@ -1730,6 +1795,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
+                app.tooltip = None;
                 let (x, y) = app.point(l);
                 app.right(x, y);
                 LRESULT(0)
@@ -1764,7 +1830,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if let Some(menu) = &mut app.menu {
                     menu.hover = view::menu_hit(menu, app.width, app.height, x, y);
                 }
-                app.hover_sector = if app.preview.is_none()
+                app.hover_sector = if !app.rebuilding_chart
                     && app.menu.is_none()
                     && !app.hits.iter().any(|hit| hit.rect.contains(x, y))
                 {
@@ -1776,6 +1842,35 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     app.mouse = (x, y);
                     app.invalidate();
                 }
+                let target = app.hovered_button().map(|hit| hit.rect);
+                if app.tooltip != target {
+                    app.tooltip = None;
+                }
+                unsafe {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: if target.is_some() && app.tooltip.is_none() {
+                            TME_LEAVE | TME_HOVER
+                        } else {
+                            TME_LEAVE
+                        },
+                        hwndTrack: hwnd,
+                        dwHoverTime: 500,
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEHOVER => {
+                app.mouse = app.point(l);
+                app.tooltip = app.hovered_button().map(|hit| hit.rect);
+                app.invalidate();
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                app.mouse = (-1.0, -1.0);
+                app.tooltip = None;
+                app.hover_sector = None;
+                app.invalidate();
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
