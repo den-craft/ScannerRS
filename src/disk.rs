@@ -767,6 +767,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set SCANNER_BENCH_PATH to the directory to scan"]
+    fn benchmark_scan() {
+        let path = PathBuf::from(std::env::var_os("SCANNER_BENCH_PATH").unwrap());
+        let start = Instant::now();
+        let mut previews = 0;
+        let tree = scan(path, &control(), 1, true, |progress, snapshot| {
+            if let Some(tree) = snapshot {
+                assert_eq!(tree.folder(0).files, progress.files);
+                assert_eq!(tree.folder(0).size, progress.bytes);
+                previews += 1;
+            }
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        println!(
+            "{elapsed:.2?}, {} folders, {} files, {} bytes, {previews} previews, incomplete={}, approximate={}",
+            tree.folders.len(),
+            tree.folder(0).files,
+            tree.folder(0).size,
+            tree.incomplete,
+            tree.approximate
+        );
+    }
+
+    #[test]
     fn traverses_empty_and_unicode_folders_and_ranks_files() {
         let fixture = Fixture::create();
         fs::create_dir(fixture.0.join("empty")).unwrap();
