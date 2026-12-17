@@ -511,13 +511,6 @@ impl Graphics {
                     }
                 }
             }
-            "zoom" => {
-                for a in [-1., 1.] {
-                    for b in [-1., 1.] {
-                        path(&[(3. * a, 7. * b), (7. * a, 7. * b), (7. * a, 3. * b)]);
-                    }
-                }
-            }
             "list" => {
                 for off in [-5., 0., 5.] {
                     self.circle(x - 6., y + off, 1.05, value);

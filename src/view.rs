@@ -230,6 +230,13 @@ fn draw_button_tooltip(app: &App, g: &mut Graphics, theme: Theme) {
 }
 
 fn button(app: &mut App, g: &mut Graphics, theme: Theme, rect: Rect, icon: &str, action: Action) {
+    draw_button_hover(app, g, theme, rect, &action);
+    let (x, y) = rect.center();
+    g.icon(icon, x, y, theme.text);
+    add_hit(app, rect, action);
+}
+
+fn draw_button_hover(app: &App, g: &mut Graphics, theme: Theme, rect: Rect, action: &Action) {
     let hovered = rect.contains(app.mouse.0, app.mouse.1) && app.menu.is_none();
     if hovered {
         g.round(
@@ -242,9 +249,6 @@ fn button(app: &mut App, g: &mut Graphics, theme: Theme, rect: Rect, icon: &str,
             },
         );
     }
-    let (x, y) = rect.center();
-    g.icon(icon, x, y, theme.text);
-    add_hit(app, rect, action);
 }
 
 fn text_button(
@@ -1102,7 +1106,7 @@ fn overview(app: &mut App, g: &mut Graphics, t: Theme) {
 
 fn chart_controls(app: &mut App, g: &mut Graphics, t: Theme) {
     let y = app.height - STATUS - 48.0;
-    let x = app.width - 188.0;
+    let x = app.width - 146.0;
     let rail = Rail::new(app.width, app.height);
     let files = Rect::new(rail.width + 17.0, y, 167.0, 34.0);
     g.round(
@@ -1125,10 +1129,17 @@ fn chart_controls(app: &mut App, g: &mut Graphics, t: Theme) {
         Action::TogglePanel,
     );
     let zoom = Rect::new(x, y, 132.0, 34.0);
-    let fit = Rect::new(x + 141.0, y, 33.0, 34.0);
-    for r in [zoom, fit] {
-        g.round(r, 8.0, t.title);
-        g.outline(r, 8.0, t.border);
+    g.round(zoom, 8.0, t.title);
+    g.outline(zoom, 8.0, t.border);
+    let zoom_text = Text::normal(14).center();
+    let can_reset = app.camera.zoom != 1.0;
+    if can_reset {
+        let reset = Rect::new(x - 42.0, y, 33.0, 34.0);
+        g.round(reset, 8.0, t.title);
+        g.outline(reset, 8.0, t.border);
+        draw_button_hover(app, g, t, reset, &Action::Fit);
+        g.text("1:1", reset, zoom_text, t.text);
+        add_hit(app, reset, Action::Fit);
     }
     button(
         app,
@@ -1150,11 +1161,12 @@ fn chart_controls(app: &mut App, g: &mut Graphics, t: Theme) {
     g.text(
         &format!("{:.0}%", app.camera.zoom * 100.0),
         middle,
-        Text::normal(14).center(),
+        zoom_text,
         t.text,
     );
-    add_hit(app, middle, Action::Fit);
-    button(app, g, t, fit, "zoom", Action::Fit);
+    if can_reset {
+        add_hit(app, middle, Action::Fit);
+    }
 }
 
 pub fn panel_rect(width: f32, height: f32) -> Rect {

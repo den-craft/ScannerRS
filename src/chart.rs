@@ -92,7 +92,7 @@ impl Camera {
     pub fn scale_at(&mut self, step: f32, x: f32, y: f32, view: Rect) {
         let (cx, cy, _) = self.geometry(view);
         let (origin_x, origin_y) = Self::origin(view);
-        let zoom = (self.zoom * step).clamp(1.0, 8.0);
+        let zoom = (self.zoom * step).clamp(0.5, 8.0);
         let ratio = zoom / self.zoom;
         self.pan = (
             x - (x - cx) * ratio - origin_x,
@@ -103,8 +103,11 @@ impl Camera {
     }
 
     pub fn clamp(&mut self, view: Rect) {
-        if self.zoom <= 1.001 {
-            *self = Self::default();
+        if (self.zoom - 1.0).abs() <= 0.001 {
+            self.zoom = 1.0;
+        }
+        if self.zoom <= 1.0 {
+            self.pan = (0.0, 0.0);
             return;
         }
         let max = view.w.min(view.h) * self.zoom * 0.42;

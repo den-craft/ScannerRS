@@ -2252,6 +2252,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zoom_buttons_allow_reducing_below_actual_size() {
+        let mut app = App::new(HWND(-1isize as *mut _), None);
+
+        app.act(Action::Minus);
+        assert_eq!(app.camera.zoom, 0.8);
+        app.act(Action::Plus);
+        assert_eq!(app.camera.zoom, 1.0);
+
+        for _ in 0..5 {
+            app.act(Action::Minus);
+        }
+        assert_eq!(app.camera.zoom, 0.5);
+        app.act(Action::Fit);
+        assert_eq!(app.camera.zoom, 1.0);
+    }
+
+    #[test]
     fn mouse_buttons_move_through_history_and_new_navigation_discards_forward() {
         let hwnd = HWND(-1isize as *mut _);
         APP.with(|app| app.replace(Some(App::new(hwnd, None))));
