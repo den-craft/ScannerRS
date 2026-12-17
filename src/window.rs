@@ -271,13 +271,24 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = GetModuleHandleW(None)?;
         let class = w!("ScannerRS.Main");
-        let icon = make_icon().unwrap_or(LoadIconW(None, IDI_APPLICATION)?);
+        let icon_name = w!("SCANNER_ICON");
+        let icon = LoadIconW(Some(instance.into()), icon_name)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
+        let small_icon = LoadImageW(
+            Some(instance.into()),
+            icon_name,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+        .map_or(icon, |handle| HICON(handle.0));
         if RegisterClassExW(&WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             hInstance: instance.into(),
             lpszClassName: class,
             hIcon: icon,
-            hIconSm: icon,
+            hIconSm: small_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpfnWndProc: Some(procedure),
             ..Default::default()
@@ -346,29 +357,6 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         CoUninitialize();
         Ok(())
     }
-}
-
-fn make_icon() -> Result<HICON> {
-    let palette = [
-        0xff17c5ac_u32,
-        0xff34bbda,
-        0xff4c8ee8,
-        0xff7861d9,
-        0xffab7cea,
-        0xff7c58c5,
-    ];
-    let mut pixels = [0u32; 32 * 32];
-    for y in 0..32 {
-        for x in 0..32 {
-            let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
-            let angle = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0) * 6.0;
-            if (6.0..14.5).contains(&dx.hypot(dy)) && (0.025..0.975).contains(&angle.fract()) {
-                pixels[y * 32 + x] = palette[angle as usize];
-            }
-        }
-    }
-    let mask = [0u8; 128];
-    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr().cast()) }
 }
 
 impl App {
