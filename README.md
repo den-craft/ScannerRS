@@ -4,7 +4,7 @@
 
 ## Запуск
 
-Скачайте [ScannerRS.exe](https://github.com/ff01demon/ScannerRS/releases/latest/download/ScannerRS.exe) и запустите его двойным щелчком.
+Скачайте [ScannerRS.exe](https://github.com/den-craft/ScannerRS/releases/latest/download/ScannerRS.exe) и запустите его двойным щелчком.
 
 ## Управление
 
