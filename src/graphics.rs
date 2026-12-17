@@ -354,6 +354,30 @@ impl Graphics {
         }
     }
 
+    pub fn wrapped_layout(
+        &mut self,
+        s: &str,
+        width: f32,
+        style: Text,
+    ) -> Option<(IDWriteTextLayout, f32)> {
+        let format = self.format(style).ok()?.clone();
+        let units: Vec<_> = s.encode_utf16().collect();
+        unsafe {
+            let layout = self
+                .writer
+                .CreateTextLayout(&units, &format, width, 8192.0)
+                .ok()?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            layout
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .ok()?;
+            layout.SetTrimming(&DWRITE_TRIMMING::default(), None).ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            Some((layout, metrics.height))
+        }
+    }
+
     pub fn draw_text_layout(&self, layout: &IDWriteTextLayout, r: Rect, value: Color) {
         self.set(value);
         unsafe {
@@ -501,6 +525,11 @@ impl Graphics {
                 }
             }
             "check" => path(&[(-4., 0.), (-1., 3.), (5., -4.)]),
+            "info" => {
+                self.outline(Rect::new(x - 7., y - 7., 14., 14.), 7., value);
+                self.circle(x, y - 3.2, 0.9, value);
+                path(&[(0., -0.5), (0., 3.5)]);
+            }
             "close" => {
                 path(&[(-5., -5.), (5., 5.)]);
                 path(&[(-5., 5.), (5., -5.)]);

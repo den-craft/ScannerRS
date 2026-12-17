@@ -1,7 +1,7 @@
 use crate::chart::{self, Camera, Entry, Rect, Sector};
 use crate::disk::{self, Control, Drive, File, Progress, State, Tree};
 use crate::graphics::Graphics;
-use crate::{programs, shell, view};
+use crate::{dialog, programs, shell, update, view};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -23,6 +23,7 @@ use windows::core::{Result, w};
 const WORK_READY: u32 = WM_APP + 1;
 const BEGIN: u32 = WM_APP + 2;
 const SEARCH_DELAY: usize = 1;
+const UPDATE_TIMER: usize = 2;
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -38,6 +39,8 @@ pub enum Action {
     Bin,
     EmptyBin,
     Settings,
+    About,
+    Update,
     Min,
     Max,
     Close,
@@ -143,6 +146,11 @@ pub struct App {
     pub query: Vec<u16>,
     pub search: bool,
     pub status_override: String,
+    update_release: Option<update::Release>,
+    update_status: update::Status,
+    update_etag: Option<String>,
+    update_checking: bool,
+    update_startup: Option<(PathBuf, bool)>,
     pub pending: Option<PathBuf>,
     pub progress: Progress,
     programs: Vec<programs::Program>,
@@ -155,6 +163,7 @@ pub struct App {
     events: mpsc::Receiver<Event>,
     shared_progress: Arc<Mutex<Option<ScanProgress>>>,
     start: Option<PathBuf>,
+    resume_summary: bool,
     details: u64,
     resize_region: (i32, i32, bool),
     press: Option<(f32, f32)>,
@@ -191,6 +200,21 @@ enum Event {
     Scanned(u64, Tree, Option<Drive>),
     Details(u64, u64, Vec<File>),
     Uninstalled(PathBuf),
+    Dialog(DialogAction, dialog::Choice),
+    Properties(std::result::Result<String, String>),
+    FileAction(std::result::Result<Option<PathBuf>, String>),
+    UpdateCheck(std::result::Result<update::Check, String>),
+    UpdateProgress(u8),
+    UpdateStaged(std::result::Result<update::Staged, String>),
+    UpdateRestart(std::result::Result<(), String>),
+}
+
+enum DialogAction {
+    Pick,
+    Export(PathBuf),
+    Delete(PathBuf, bool),
+    Uninstall(Box<programs::Program>),
+    EmptyBin,
 }
 
 fn wake(hwnd: isize) {
@@ -266,7 +290,7 @@ thread_local! {
     static DEFERRED_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn run(path: Option<PathBuf>) -> Result<()> {
+pub fn run(startup: update::Startup) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = GetModuleHandleW(None)?;
@@ -320,7 +344,17 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        APP.with_borrow_mut(|app| *app = Some(App::new(hwnd, path)));
+        APP.with_borrow_mut(|app| {
+            let mut state = App::new(hwnd, startup.path);
+            if let Some(folder) = startup.validation {
+                state.resume_summary = state.start.is_none();
+                state.update_startup = Some((folder, startup.recovered));
+                if startup.recovered {
+                    state.update_status = update::Status::Failed;
+                }
+            }
+            *app = Some(state);
+        });
         APP.with_borrow_mut(|app| app.as_mut().unwrap().resize());
         let preference = DWM_WINDOW_CORNER_PREFERENCE(2);
         let _ = DwmSetWindowAttribute(
@@ -414,6 +448,11 @@ impl App {
             query: Vec::new(),
             search: false,
             status_override: String::new(),
+            update_release: None,
+            update_status: update::Status::Idle,
+            update_etag: None,
+            update_checking: false,
+            update_startup: None,
             pending: None,
             progress: Progress::default(),
             programs: Vec::new(),
@@ -426,6 +465,7 @@ impl App {
             events: receiver,
             shared_progress,
             start,
+            resume_summary: false,
             details: 0,
             resize_region: (0, 0, false),
             press: None,
@@ -435,6 +475,110 @@ impl App {
 
     pub fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
         if self.ru { ru } else { en }
+    }
+
+    fn dialogs(&self) -> dialog::Parent {
+        dialog::Parent {
+            hwnd: self.hwnd,
+            ru: self.ru,
+            light: self.light,
+        }
+    }
+
+    fn reply(&self, action: DialogAction) -> Box<dyn FnOnce(dialog::Choice)> {
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        Box::new(move |choice| {
+            let _ = send.send(Event::Dialog(action, choice));
+            wake(hwnd);
+        })
+    }
+
+    pub fn update_label(&self) -> Option<(String, bool)> {
+        use update::Status::*;
+        let available = self.update_release.as_ref();
+        Some(match &self.update_status {
+            Idle => (
+                format!(
+                    "{} {}",
+                    self.t("Обновить до", "Update to"),
+                    available?.version
+                ),
+                true,
+            ),
+            Downloading(percent) => (
+                format!("{} {percent}%", self.t("Загрузка", "Downloading")),
+                false,
+            ),
+            Applying => (self.t("Перезапуск…", "Restarting…").into(), false),
+            Failed if available.is_some() => (
+                self.t("Ошибка · Повторить", "Update failed · Retry").into(),
+                true,
+            ),
+            Failed => (self.t("Не удалось обновить", "Update failed").into(), false),
+        })
+    }
+
+    fn check_updates(&mut self) {
+        if self.update_checking
+            || !update::enabled()
+            || matches!(
+                self.update_status,
+                update::Status::Downloading(_) | update::Status::Applying
+            )
+        {
+            return;
+        }
+        self.update_checking = true;
+        let etag = self.update_etag.clone();
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = update::check(etag).map_err(|error| error.to_string());
+            let _ = send.send(Event::UpdateCheck(result));
+            wake(hwnd);
+        });
+    }
+
+    fn download_update(&mut self) {
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        if matches!(
+            self.update_status,
+            update::Status::Downloading(_) | update::Status::Applying
+        ) {
+            return;
+        }
+        self.update_status = update::Status::Downloading(0);
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = update::download(&release, |percent| {
+                if send.send(Event::UpdateProgress(percent)).is_err() {
+                    return false;
+                }
+                wake(hwnd);
+                true
+            })
+            .map_err(|error| error.to_string());
+            let _ = send.send(Event::UpdateStaged(result));
+            wake(hwnd);
+        });
+    }
+
+    fn stage_update(&mut self, staged: update::Staged) {
+        self.update_status = update::Status::Applying;
+        let path = self.pending.clone().or_else(|| self.path());
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = staged
+                .handoff(path.as_deref())
+                .map_err(|error| error.to_string());
+            let _ = send.send(Event::UpdateRestart(result));
+            wake(hwnd);
+        });
     }
 
     fn invalidate(&self) {
@@ -472,6 +616,9 @@ impl App {
             match event {
                 Event::Drives(drives) => {
                     self.drives = drives;
+                    if std::mem::take(&mut self.resume_summary) {
+                        continue;
+                    }
                     let path = self.start.take().or_else(|| {
                         let system = std::env::var("SystemDrive").ok();
                         self.drives
@@ -485,6 +632,50 @@ impl App {
                     }
                 }
                 Event::Programs(programs) => self.programs = programs,
+                Event::Dialog(action, choice) => self.dialog_result(action, choice),
+                Event::Properties(Ok(body)) => {
+                    let result = self.dialogs().properties(body);
+                    self.error(result);
+                }
+                Event::Properties(Err(error)) | Event::FileAction(Err(error)) => {
+                    self.status_override = error
+                }
+                Event::FileAction(Ok(Some(path))) => {
+                    if self
+                        .path()
+                        .is_some_and(|current| current.starts_with(&path))
+                        || self
+                            .tree
+                            .as_ref()
+                            .is_some_and(|tree| tree.locate(&path).is_some())
+                    {
+                        self.begin_scan(path, ScanMode::Compare);
+                    }
+                }
+                Event::FileAction(Ok(None)) => {}
+                Event::UpdateCheck(result) => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(update::Check::Releases(etag, release)) => {
+                            self.update_etag = etag;
+                            self.update_release = release;
+                            dialog::update_about(self.hwnd, self.update_release.as_ref());
+                        }
+                        Ok(update::Check::Unchanged) => {}
+                        Err(error) => update::log_error("update check", &error),
+                    }
+                }
+                Event::UpdateProgress(percent) => {
+                    self.update_status = update::Status::Downloading(percent)
+                }
+                Event::UpdateStaged(Ok(staged)) => self.stage_update(staged),
+                Event::UpdateStaged(Err(error)) | Event::UpdateRestart(Err(error)) => {
+                    update::log_error("update", &error);
+                    self.update_status = update::Status::Failed;
+                }
+                Event::UpdateRestart(Ok(())) => unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
                 Event::Scanned(id, tree, drive) if id == self.control.generation.load(Relaxed) => {
                     self.pending = None;
                     self.preview = None;
@@ -1054,9 +1245,10 @@ impl App {
         self.refresh_rows();
     }
 
-    fn error<T>(&self, result: Result<T>) {
+    fn error<T>(&mut self, result: Result<T>) {
         if let Err(error) = result {
-            shell::message(Some(self.hwnd), "Scanner RS", &error.to_string());
+            self.status_override = error.to_string();
+            self.invalidate();
         }
     }
 
@@ -1068,27 +1260,32 @@ impl App {
                 .is_some_and(|tree| path != tree.root && path.starts_with(&tree.root))
     }
 
-    fn delete(&mut self, path: PathBuf, recycle: bool) {
+    fn ask_delete(&mut self, path: PathBuf, recycle: bool) {
+        if !self.can_delete(&path) {
+            return;
+        }
         let title = if recycle {
             self.t("Переместить в корзину?", "Move to Recycle Bin?")
         } else {
             self.t("Удалить безвозвратно?", "Delete permanently?")
         };
-        if !self.can_delete(&path) || !shell::confirm(self.hwnd, title, &path.display().to_string())
-        {
-            return;
-        }
-        match shell::delete(self.hwnd, &path, recycle) {
-            Ok(true) => {
-                if let Some(parent) = path.parent() {
-                    self.begin_scan(parent.to_owned(), ScanMode::Compare);
-                }
-            }
-            result => self.error(result),
-        }
+        let body = path.display().to_string();
+        let verb = if recycle {
+            self.t("В корзину", "Move to bin")
+        } else {
+            self.t("Удалить", "Delete")
+        };
+        let result = self.dialogs().confirm(
+            title,
+            body,
+            verb,
+            true,
+            self.reply(DialogAction::Delete(path, recycle)),
+        );
+        self.error(result);
     }
 
-    fn uninstall(&mut self, program: &programs::Program) {
+    fn ask_uninstall(&mut self, program: Box<programs::Program>) {
         let question = format!(
             "{}\n{}\n{}\n\n\"{}\" {}",
             program.name,
@@ -1097,13 +1294,17 @@ impl App {
             program.command.exe.display(),
             program.command.arguments
         );
-        if !shell::confirm(
-            self.hwnd,
+        let result = self.dialogs().confirm(
             self.t("Запустить деинсталлятор?", "Start uninstaller?"),
-            &question,
-        ) {
-            return;
-        }
+            question,
+            self.t("Запустить", "Start"),
+            true,
+            self.reply(DialogAction::Uninstall(program)),
+        );
+        self.error(result);
+    }
+
+    fn uninstall(&mut self, program: &programs::Program) {
         match shell::uninstall(self.hwnd, &program.command) {
             Ok(Some(process)) => {
                 let address = self.hwnd.0 as isize;
@@ -1132,29 +1333,136 @@ impl App {
         }
     }
 
-    fn export(&mut self) {
+    fn browse(&mut self, save: bool) {
+        let path = self.path();
+        let action = if save {
+            let Some(path) = path.clone() else { return };
+            DialogAction::Export(path)
+        } else {
+            DialogAction::Pick
+        };
+        let result = self.dialogs().browse(
+            path.or_else(|| self.pending.clone())
+                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                .or_else(|| self.drives.first().map(|drive| drive.root.clone()))
+                .unwrap_or_else(|| PathBuf::from(r"C:\")),
+            self.drives.iter().map(|drive| drive.root.clone()).collect(),
+            save,
+            self.reply(action),
+        );
+        self.error(result);
+    }
+
+    fn export(&mut self, source: PathBuf, destination: PathBuf, overwrite: bool) {
         let Some(tree) = &self.tree else {
             return;
         };
-        let Ok(destination) = shell::csv_dialog(self.hwnd) else {
+        let Some(focus) = tree.locate(&source) else {
+            self.status_override = self
+                .t(
+                    "Результат сканирования изменился. Откройте экспорт заново.",
+                    "The scan result changed. Open export again.",
+                )
+                .into();
             return;
         };
         let result = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let file = std::fs::File::create(destination)?;
-            let mut writer = std::io::BufWriter::new(file);
+            let parent = destination
+                .parent()
+                .ok_or_else(|| std::io::Error::other("Missing directory"))?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            let mut writer = std::io::BufWriter::new(file.as_file_mut());
             writer.write_all(&[0xef, 0xbb, 0xbf])?;
             writeln!(writer, "Path,Bytes,Files")?;
-            for id in tree.reachable(self.focus) {
+            for id in tree.reachable(focus) {
                 let path = tree.path(id).to_string_lossy().replace('"', "\"\"");
                 let node = tree.folder(id);
                 writeln!(writer, "\"{path}\",{},{}", node.size, node.files)?;
             }
-            writer.flush()
+            writer.flush()?;
+            drop(writer);
+            if overwrite {
+                file.persist(destination)?;
+            } else {
+                file.persist_noclobber(destination)?;
+            }
+            Ok(())
         })();
         if let Err(error) = result {
-            shell::message(Some(self.hwnd), "Scanner RS", &error.to_string());
+            self.status_override = error.to_string();
+        } else {
+            self.status_override = self.t("CSV сохранён", "CSV saved").into();
         }
+    }
+
+    fn dialog_result(&mut self, action: DialogAction, choice: dialog::Choice) {
+        use dialog::Choice;
+        match (action, choice) {
+            (DialogAction::Pick, Choice::Folder(path)) => self.open_root(path),
+            (DialogAction::Export(source), Choice::Save(path, overwrite)) => {
+                self.export(source, path, overwrite)
+            }
+            (DialogAction::Delete(path, recycle), Choice::Confirmed) if self.can_delete(&path) => {
+                let failed = self.t("Не удалось удалить объект", "Unable to delete the item");
+                self.file_action(move || {
+                    if shell::delete(&path, recycle).map_err(|error| error.to_string())? {
+                        Ok(path.parent().map(Path::to_owned))
+                    } else {
+                        Err(failed.into())
+                    }
+                });
+            }
+            (DialogAction::EmptyBin, Choice::Confirmed) => {
+                let root = self.tree.as_ref().map(|tree| tree.root.clone());
+                self.file_action(move || {
+                    shell::empty_bin()
+                        .map(|()| root)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            (DialogAction::Uninstall(program), Choice::Confirmed) => self.uninstall(&program),
+            _ => {}
+        }
+    }
+
+    fn file_action(
+        &self,
+        action: impl FnOnce() -> std::result::Result<Option<PathBuf>, String> + Send + 'static,
+    ) {
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
+            let result = match result {
+                Ok(()) => {
+                    let result = action();
+                    unsafe {
+                        CoUninitialize();
+                    }
+                    result
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = send.send(Event::FileAction(result));
+            wake(hwnd);
+        });
+    }
+
+    fn properties(&self, path: PathBuf) {
+        let send = self.event_sender.clone();
+        let hwnd = self.hwnd.0 as isize;
+        let ru = self.ru;
+        let scanned_size = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.locate(&path).map(|id| tree.folder(id).size));
+        std::thread::spawn(move || {
+            let result =
+                shell::properties(&path, scanned_size, ru).map_err(|error| error.to_string());
+            let _ = send.send(Event::Properties(result));
+            wake(hwnd);
+        });
     }
 
     fn act(&mut self, action: Action) {
@@ -1183,11 +1491,7 @@ impl App {
                     self.begin_scan(path, ScanMode::Refresh);
                 }
             }
-            Pick => {
-                if let Ok(path) = shell::folder_dialog(self.hwnd) {
-                    self.open_root(path);
-                }
-            }
+            Pick => self.browse(false),
             Search => {
                 self.search = true;
                 self.panel = Some(Panel::Search);
@@ -1214,15 +1518,25 @@ impl App {
                 false,
             )),
             EmptyBin => {
-                let result = shell::empty_bin(self.hwnd);
-                if result.is_ok()
-                    && let Some(root) = self.tree.as_ref().map(|tree| tree.root.clone())
-                {
-                    self.begin_scan(root, ScanMode::Compare);
-                }
+                let result = self.dialogs().confirm(
+                    self.t("Очистить корзину?", "Empty Recycle Bin?"),
+                    self.t(
+                        "Все объекты в корзине будут удалены безвозвратно.",
+                        "All items in the Recycle Bin will be permanently deleted.",
+                    )
+                    .into(),
+                    self.t("Очистить", "Empty"),
+                    true,
+                    self.reply(DialogAction::EmptyBin),
+                );
                 self.error(result);
             }
             Settings => self.settings(),
+            About => {
+                let result = self.dialogs().about(self.update_release.as_ref());
+                self.error(result);
+            }
+            Update => self.download_update(),
             Min => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -1271,12 +1585,10 @@ impl App {
                 Ok(()) => self.status_override = self.t("Путь скопирован", "Path copied").into(),
                 Err(err) => self.error::<()>(Err(err)),
             },
-            Properties(path) => {
-                self.error(shell::launch(self.hwnd, "properties", &path, "", false))
-            }
-            Recycle(path) => self.delete(path, true),
-            Delete(path) => self.delete(path, false),
-            Uninstall(program) => self.uninstall(&program),
+            Properties(path) => self.properties(path),
+            Recycle(path) => self.ask_delete(path, true),
+            Delete(path) => self.ask_delete(path, false),
+            Uninstall(program) => self.ask_uninstall(program),
             ToggleSummary(index) => {
                 if let Some(drive) = self.drives.get(index)
                     && !self.excluded.remove(&drive.root)
@@ -1291,12 +1603,13 @@ impl App {
             Theme => {
                 self.light = !self.light;
                 view::save_theme(self.light);
+                dialog::theme_changed(self.hwnd, self.light);
             }
             Color => {
                 self.by_type = !self.by_type;
                 self.rebuild();
             }
-            Export => self.export(),
+            Export => self.browse(true),
             Changes => self.set_panel(Panel::Changes),
             ExplorerIntegration => match shell::toggle_explorer() {
                 Ok(enabled) => {
@@ -1427,6 +1740,10 @@ impl App {
     fn key(&mut self, key: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if key == VK_F1.0 {
+            self.act(Action::About);
+            return true;
+        }
         if ctrl && key == b'F' as u16 {
             self.act(Action::Search);
             return true;
@@ -1599,6 +1916,9 @@ impl App {
         if let Some(mut gfx) = self.gfx.take() {
             if view::paint(self, &mut gfx).is_ok() {
                 self.gfx = Some(gfx);
+                if let Some((folder, recovered)) = self.update_startup.take() {
+                    update::window_open(folder, recovered);
+                }
             } else {
                 self.shapes.clear();
                 self.labels.clear();
@@ -1641,7 +1961,7 @@ impl App {
                 return LRESULT(edge as isize);
             }
         }
-        LRESULT(if y < 40.0 && x < self.width - 176.0 {
+        LRESULT(if y < 41.0 && x < view::title_controls_start(self) {
             HTCAPTION
         } else {
             HTCLIENT
@@ -1714,6 +2034,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             BEGIN => {
                 let _ = app.request.send(Job::Drives);
                 let _ = app.request.send(Job::Programs);
+                if update::enabled() {
+                    unsafe {
+                        SetTimer(Some(hwnd), UPDATE_TIMER, update::HOURLY_MS, None);
+                    }
+                    app.check_updates();
+                }
                 LRESULT(0)
             }
             WORK_READY => {
@@ -1901,6 +2227,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     app.query.push(w.0 as u16);
                     app.delay_search();
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == UPDATE_TIMER => {
+                app.check_updates();
                 LRESULT(0)
             }
             WM_TIMER if w.0 == SEARCH_DELAY => {

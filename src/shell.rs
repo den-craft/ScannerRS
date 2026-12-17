@@ -1,34 +1,14 @@
 use crate::{programs::Launch, wide};
-use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use std::path::Path;
+use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, SYSTEMTIME};
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result};
-
-pub fn message(owner: Option<HWND>, title: &str, body: &str) {
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(wide(body).as_ptr()),
-            PCWSTR(wide(title).as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
-pub fn confirm(owner: HWND, title: &str, body: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(wide(body).as_ptr()),
-            PCWSTR(wide(title).as_ptr()),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) == IDYES
-    }
-}
 
 pub fn launch(
     owner: HWND,
@@ -44,12 +24,7 @@ pub fn launch(
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC
             | SEE_MASK_FLAG_NO_UI
-            | if waitable { SEE_MASK_NOCLOSEPROCESS } else { 0 }
-            | if verb.as_slice() == wide("properties") {
-                SEE_MASK_INVOKEIDLIST
-            } else {
-                0
-            },
+            | if waitable { SEE_MASK_NOCLOSEPROCESS } else { 0 },
         hwnd: owner,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(path.as_ptr()),
@@ -79,30 +54,15 @@ pub fn reveal(owner: HWND, path: &Path) -> Result<()> {
     }
 }
 
-pub fn folder_dialog(owner: HWND) -> Result<PathBuf> {
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.Show(Some(owner))?;
-        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        use std::os::windows::ffi::OsStringExt;
-        let value = PathBuf::from(std::ffi::OsString::from_wide(path.as_wide()));
-        CoTaskMemFree(Some(path.0.cast()));
-        Ok(value)
-    }
-}
-
-pub fn delete(owner: HWND, path: &Path, recycle: bool) -> Result<bool> {
+pub fn delete(path: &Path, recycle: bool) -> Result<bool> {
     unsafe {
         let operation: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-        operation.SetOwnerWindow(owner)?;
-        let flags = if recycle {
-            FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
-        } else {
-            FILEOPERATION_FLAGS(0)
-        };
+        let mut flags =
+            FOF_NOERRORUI | FOFX_EARLYFAILURE | FOF_SILENT | FOF_NOCONFIRMATION | FOFX_NOCOPYHOOKS;
+        if recycle {
+            flags |= FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE;
+        }
         operation.SetOperationFlags(flags)?;
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None)?;
         operation.DeleteItem(&item, None)?;
@@ -111,8 +71,73 @@ pub fn delete(owner: HWND, path: &Path, recycle: bool) -> Result<bool> {
     }
 }
 
-pub fn empty_bin(owner: HWND) -> Result<()> {
-    unsafe { SHEmptyRecycleBinW(Some(owner), None, SHERB_NOSOUND) }
+pub fn empty_bin() -> Result<()> {
+    unsafe {
+        SHEmptyRecycleBinW(
+            None,
+            None,
+            SHERB_NOSOUND | SHERB_NOPROGRESSUI | SHERB_NOCONFIRMATION,
+        )
+    }
+}
+
+pub fn properties(path: &Path, scanned_size: Option<u64>, ru: bool) -> std::io::Result<String> {
+    use std::os::windows::fs::MetadataExt;
+    let t = |ru_text, en_text| if ru { ru_text } else { en_text };
+    let meta = path.symlink_metadata()?;
+    let kind = if meta.is_symlink() {
+        t("Ссылка", "Link")
+    } else if meta.is_dir() {
+        t("Папка", "Folder")
+    } else {
+        t("Файл", "File")
+    };
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let mut body = format!(
+        "{name}\n\n{}  {}\n{}  {kind}",
+        t("Путь", "Path"),
+        path.display(),
+        t("Тип", "Type"),
+    );
+    if let Some(size) = scanned_size.or_else(|| meta.is_file().then_some(meta.len())) {
+        body.push_str(&format!(
+            "\n{}  {}",
+            t("Размер", "Size"),
+            crate::disk::size(size, ru)
+        ));
+    }
+    for (field, time) in [
+        (t("Создан", "Created"), meta.creation_time()),
+        (t("Изменён", "Modified"), meta.last_write_time()),
+        (
+            t("Последний доступ", "Last accessed"),
+            meta.last_access_time(),
+        ),
+    ] {
+        if time == 0 {
+            continue;
+        }
+        let file = FILETIME {
+            dwLowDateTime: time as u32,
+            dwHighDateTime: (time >> 32) as u32,
+        };
+        let mut local = FILETIME::default();
+        let mut date = SYSTEMTIME::default();
+        let result = unsafe {
+            FileTimeToLocalFileTime(&file, &mut local)
+                .and_then(|()| FileTimeToSystemTime(&local, &mut date))
+        };
+        if result.is_ok() {
+            body.push_str(&format!(
+                "\n{field}  {:02}.{:02}.{}  {:02}:{:02}",
+                date.wDay, date.wMonth, date.wYear, date.wHour, date.wMinute
+            ));
+        }
+    }
+    Ok(body)
 }
 
 pub fn copy(owner: HWND, path: &Path) -> Result<()> {
@@ -151,22 +176,6 @@ fn free(data: HGLOBAL) {
         let _ = windows::Win32::Foundation::GlobalFree(Some(data));
     }
 }
-pub fn csv_dialog(owner: HWND) -> Result<PathBuf> {
-    unsafe {
-        let dialog: IFileSaveDialog =
-            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
-        dialog.SetFileName(windows::core::w!("ScannerRS.csv"))?;
-        dialog.SetDefaultExtension(windows::core::w!("csv"))?;
-        dialog.Show(Some(owner))?;
-        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        use std::os::windows::ffi::OsStringExt;
-        let result = PathBuf::from(std::ffi::OsString::from_wide(path.as_wide()));
-        CoTaskMemFree(Some(path.0.cast()));
-        Ok(result)
-    }
-}
-
 pub fn toggle_explorer() -> Result<bool> {
     use windows::Win32::System::Registry::*;
     let keys = [

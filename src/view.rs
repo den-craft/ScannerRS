@@ -23,24 +23,24 @@ const LOGO: [Color; 7] = [
 ];
 
 #[derive(Clone, Copy)]
-struct Theme {
-    background: Color,
-    title: Color,
+pub(crate) struct Theme {
+    pub(crate) background: Color,
+    pub(crate) title: Color,
     toolbar: Color,
     rail: Color,
-    panel: Color,
-    raised: Color,
-    border: Color,
-    text: Color,
-    muted: Color,
-    accent: Color,
+    pub(crate) panel: Color,
+    pub(crate) raised: Color,
+    pub(crate) border: Color,
+    pub(crate) text: Color,
+    pub(crate) muted: Color,
+    pub(crate) accent: Color,
     used_space: Color,
-    selected: Color,
-    danger: Color,
+    pub(crate) selected: Color,
+    pub(crate) danger: Color,
 }
 
 impl Theme {
-    fn new(light: bool) -> Self {
+    pub(crate) fn new(light: bool) -> Self {
         if light {
             Self {
                 background: 0xf5f7fb,
@@ -170,6 +170,7 @@ fn add_hit(app: &mut App, rect: Rect, action: Action) {
         Action::Programs => app.t("Открыть список программ", "Open installed programs"),
         Action::Bin => app.t("Открыть корзину", "Open Recycle Bin"),
         Action::Settings => app.t("Настройки", "Settings"),
+        Action::About => app.t("О программе", "About Scanner RS"),
         Action::Min => app.t("Свернуть окно", "Minimize window"),
         Action::Max => app.t(
             "Развернуть или восстановить окно",
@@ -269,24 +270,66 @@ fn text_button(
     add_hit(app, rect, action);
 }
 
-fn titlebar(app: &mut App, g: &mut Graphics, t: Theme) {
-    g.fill(Rect::new(0.0, 0.0, app.width, TITLE), t.title);
-    g.fill(Rect::new(0.0, TITLE, app.width, 1.0), t.border);
+pub(crate) fn logo(g: &mut Graphics, center: (f32, f32), scale: f32) {
     let sweep = std::f32::consts::TAU / LOGO.len() as f32;
     for (i, color) in LOGO.iter().enumerate() {
         let a = chart::START + sweep * i as f32;
-        if let Ok(logo) = g.wedge((29.0, 21.0), (5.5, 13.4), (a + 0.037, a + sweep - 0.037)) {
+        if let Ok(logo) = g.wedge(
+            center,
+            (5.5 * scale, 13.4 * scale),
+            (a + 0.037, a + sweep - 0.037),
+        ) {
             g.shape(&logo, *color);
         }
     }
+}
+
+const TITLE_CONTROLS: f32 = 214.0;
+const UPDATE_WIDTH: f32 = 225.0;
+
+pub fn title_controls_start(app: &App) -> f32 {
+    app.width
+        - TITLE_CONTROLS
+        - if app.update_label().is_some() {
+            UPDATE_WIDTH
+        } else {
+            0.0
+        }
+}
+
+fn titlebar(app: &mut App, g: &mut Graphics, t: Theme) {
+    g.fill(Rect::new(0.0, 0.0, app.width, TITLE), t.title);
+    g.fill(Rect::new(0.0, TITLE, app.width, 1.0), t.border);
+    logo(g, (29.0, 21.0), 1.0);
     g.text(
         "Scanner RS",
-        Rect::new(51.0, 1.0, 230.0, TITLE - 1.0),
+        Rect::new(51.0, 1.0, title_controls_start(app) - 62.0, TITLE - 1.0),
         Text::strong(19),
         t.text,
     );
+    if let Some((label, interactive)) = app.update_label() {
+        let style = Text::strong(13);
+        let width = (g.measure(&label, style) + 24.0).min(UPDATE_WIDTH - 12.0);
+        let area = Rect::new(app.width - TITLE_CONTROLS - width - 8.0, 7.0, width, 27.0);
+        let hover = interactive && area.contains(app.mouse.0, app.mouse.1) && app.menu.is_none();
+        g.round(
+            area,
+            7.0,
+            if hover {
+                mix(t.selected, t.accent, 0.16)
+            } else {
+                t.selected
+            },
+        );
+        g.outline(area, 7.0, mix(t.selected, t.accent, 0.45));
+        g.text(&label, area.inset(6.0), style.center(), t.accent);
+        if interactive {
+            add_hit(app, area, Action::Update);
+        }
+    }
     for (i, (icon, action)) in [
         ("settings", Action::Settings),
+        ("info", Action::About),
         ("min", Action::Min),
         ("max", Action::Max),
         ("close", Action::Close),
@@ -298,7 +341,12 @@ fn titlebar(app: &mut App, g: &mut Graphics, t: Theme) {
             app,
             g,
             t,
-            Rect::new(app.width - 172.0 + i as f32 * 42.0, 2.0, 41.0, 37.0),
+            Rect::new(
+                app.width - TITLE_CONTROLS + i as f32 * 42.0,
+                5.0,
+                41.0,
+                34.0,
+            ),
             icon,
             action,
         );

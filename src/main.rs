@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chart;
+mod dialog;
 mod disk;
 mod graphics;
 mod programs;
 mod shell;
+mod update;
 mod view;
 mod window;
 
@@ -17,9 +19,10 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 fn main() {
-    let path = std::env::args_os().nth(1).map(startup_path);
-    if let Err(error) = window::run(path) {
-        shell::message(None, "Scanner RS", &error.to_string());
+    if let Some(startup) = update::startup(std::env::args_os().skip(1).collect())
+        && let Err(error) = window::run(startup)
+    {
+        update::log_error("startup", &error);
     }
 }
 
