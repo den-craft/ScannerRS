@@ -580,13 +580,12 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
     for (i, sector) in app.sectors.iter().enumerate() {
         let color = sector_color(app, sector, t);
         let highlight = app.hover_sector == Some(i)
-            || (sector.depth <= 2
-                && chain.as_ref().is_some_and(|path| {
-                    matches!(sector.entry, Entry::Folder(_))
-                        && app
-                            .entry_path(sector.entry)
-                            .is_some_and(|item| path.starts_with(item))
-                }));
+            || chain.as_ref().is_some_and(|path| {
+                matches!(sector.entry, Entry::Folder(_))
+                    && app
+                        .entry_path(sector.entry)
+                        .is_some_and(|item| path.starts_with(item))
+            });
         let color = if highlight {
             mix(color, 0xffffff, 0.19)
         } else if search.as_ref().is_some_and(|needle| {
