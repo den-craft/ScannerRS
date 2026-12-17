@@ -1,0 +1,1876 @@
+use crate::chart::{self, Camera, Entry, Rect, Sector};
+use crate::disk::{self, Control, Drive, File, Progress, State, Tree};
+use crate::graphics::Graphics;
+use crate::{programs, shell, view};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, mpsc};
+use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Graphics::Direct2D::ID2D1PathGeometry;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Result, w};
+
+const WORK_READY: u32 = WM_APP + 1;
+const BEGIN: u32 = WM_APP + 2;
+const SEARCH_DELAY: usize = 1;
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Pick,
+    Search,
+    Summary,
+    Drive(usize),
+    Programs,
+    Bin,
+    EmptyBin,
+    Settings,
+    Min,
+    Max,
+    Close,
+    Minus,
+    Plus,
+    Fit,
+    TogglePanel,
+    Page(i32),
+    Enter(PathBuf),
+    ToggleHidden(PathBuf),
+    Rescan(PathBuf),
+    Open(PathBuf),
+    Reveal(PathBuf),
+    Copy(PathBuf),
+    Properties(PathBuf),
+    Recycle(PathBuf),
+    Delete(PathBuf),
+    Uninstall(Box<programs::Program>),
+    ToggleSummary(usize),
+    Pause,
+    Cancel,
+    Theme,
+    Color,
+    Export,
+    Changes,
+    Folders,
+    ExplorerIntegration,
+}
+
+pub struct Hit {
+    pub rect: Rect,
+    pub action: Action,
+}
+pub struct MenuItem {
+    pub text: String,
+    pub action: Action,
+    pub danger: bool,
+}
+pub struct Menu {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<MenuItem>,
+    pub hover: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub folder: bool,
+    pub delta: Option<i128>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Files,
+    Folders,
+    Search,
+    Changes,
+}
+
+#[derive(PartialEq, Eq)]
+enum Location {
+    Summary,
+    Folder(PathBuf),
+}
+
+pub struct App {
+    pub hwnd: HWND,
+    gfx: Option<Graphics>,
+    dpi: u32,
+    pub width: f32,
+    pub height: f32,
+    pub ru: bool,
+    pub light: bool,
+    pub by_type: bool,
+    pub drives: Vec<Drive>,
+    pub drive_scroll: usize,
+    pub excluded: HashSet<PathBuf>,
+    pub tree: Option<Tree>,
+    preview: Option<Tree>,
+    pub focus: u32,
+    local_files: Vec<File>,
+    back: Vec<Location>,
+    forward: Vec<Location>,
+    hidden: HashSet<PathBuf>,
+    pub camera: Camera,
+    pub chart: Rect,
+    pub sectors: Vec<Sector>,
+    pub shapes: Vec<Option<ID2D1PathGeometry>>,
+    pub labels: Vec<view::Label>,
+    pub hover_sector: Option<usize>,
+    pub mouse: (f32, f32),
+    pub hits: Vec<Hit>,
+    pub menu: Option<Menu>,
+    pub panel: Option<Panel>,
+    pub rows: Vec<Row>,
+    pub list_page: usize,
+    pub query: Vec<u16>,
+    pub search: bool,
+    pub status_override: String,
+    pub pending: Option<PathBuf>,
+    pub progress: Progress,
+    programs: Vec<programs::Program>,
+    changes: Vec<Row>,
+    previous: HashMap<PathBuf, u64>,
+    comparison_root: Option<PathBuf>,
+    pub control: Arc<Control>,
+    request: mpsc::Sender<Job>,
+    event_sender: mpsc::Sender<Event>,
+    events: mpsc::Receiver<Event>,
+    shared_progress: Arc<Mutex<Option<ScanProgress>>>,
+    start: Option<PathBuf>,
+    details: u64,
+    resize_region: (i32, i32, bool),
+    press: Option<(f32, f32)>,
+    dragged: bool,
+}
+
+enum Job {
+    Scan {
+        id: u64,
+        path: PathBuf,
+        drive: Option<Drive>,
+        preview: bool,
+    },
+    Details(u64, u64, PathBuf),
+    Drives,
+    Programs,
+}
+
+struct ScanProgress {
+    id: u64,
+    progress: Progress,
+    preview: Option<Tree>,
+}
+enum Event {
+    Drives(Vec<Drive>),
+    Programs(Vec<programs::Program>),
+    Scanned(u64, Tree, Option<Drive>),
+    Details(u64, u64, Vec<File>),
+    Uninstalled(PathBuf),
+}
+
+fn wake(hwnd: isize) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WORK_READY, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn worker(
+    hwnd: isize,
+    request: mpsc::Receiver<Job>,
+    events: mpsc::Sender<Event>,
+    progress: Arc<Mutex<Option<ScanProgress>>>,
+    control: Arc<Control>,
+) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    while let Ok(job) = request.recv() {
+        let event = match job {
+            Job::Drives => Event::Drives(disk::drives()),
+            Job::Programs => Event::Programs(programs::load()),
+            Job::Scan {
+                id,
+                path,
+                mut drive,
+                preview,
+            } => {
+                if control.generation.load(Relaxed) != id {
+                    continue;
+                }
+                let tree = disk::scan(path, &control, id, preview, |current, preview| {
+                    let mut progress = progress.lock().unwrap();
+                    let should_wake = progress.is_none();
+                    *progress = Some(ScanProgress {
+                        id,
+                        progress: current,
+                        preview,
+                    });
+                    drop(progress);
+                    if should_wake {
+                        wake(hwnd);
+                    }
+                });
+                let Some(tree) = tree else {
+                    continue;
+                };
+                if let Some(drive) = &mut drive {
+                    disk::refresh_drive(drive);
+                }
+                Event::Scanned(id, tree, drive)
+            }
+            Job::Details(generation, id, path) => {
+                if control.generation.load(Relaxed) != generation {
+                    continue;
+                }
+                Event::Details(
+                    generation,
+                    id,
+                    disk::folder_files(&path, &control, generation),
+                )
+            }
+        };
+        if events.send(event).is_err() {
+            break;
+        }
+        wake(hwnd);
+    }
+}
+
+thread_local! {
+    static APP: std::cell::RefCell<Option<App>> = const { std::cell::RefCell::new(None) };
+    static DEFERRED_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn run(path: Option<PathBuf>) -> Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let instance = GetModuleHandleW(None)?;
+        let class = w!("ScannerRS.Main");
+        let icon = make_icon().unwrap_or(LoadIconW(None, IDI_APPLICATION)?);
+        if RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hIcon: icon,
+            hIconSm: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpfnWndProc: Some(procedure),
+            ..Default::default()
+        }) == 0
+        {
+            return Err(windows::core::Error::from_win32());
+        }
+        let dpi = GetDpiForSystem().max(96);
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let win_width = (1248 * dpi as i32 / 96).min((work.right - work.left - 32).max(620));
+        let win_height = (835 * dpi as i32 / 96).min((work.bottom - work.top - 32).max(440));
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class,
+            w!("Scanner RS"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            work.left + (work.right - work.left - win_width) / 2,
+            work.top + (work.bottom - work.top - win_height) / 2,
+            win_width,
+            win_height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        APP.with_borrow_mut(|app| *app = Some(App::new(hwnd, path)));
+        APP.with_borrow_mut(|app| app.as_mut().unwrap().resize());
+        let preference = DWM_WINDOW_CORNER_PREFERENCE(2);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            4,
+        );
+        let border = DWMWA_COLOR_NONE;
+        // Windows 11 can hide the system border while retaining rounded corners.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        PostMessageW(Some(hwnd), BEGIN, WPARAM(0), LPARAM(0))?;
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if DEFERRED_READY.replace(false) {
+                APP.with_borrow_mut(|app| {
+                    if let Some(app) = app {
+                        app.ready();
+                    }
+                });
+            }
+        }
+        APP.with_borrow_mut(|app| {
+            app.take();
+        });
+        CoUninitialize();
+        Ok(())
+    }
+}
+
+fn make_icon() -> Result<HICON> {
+    let palette = [
+        0xff17c5ac_u32,
+        0xff34bbda,
+        0xff4c8ee8,
+        0xff7861d9,
+        0xffab7cea,
+        0xff7c58c5,
+    ];
+    let mut pixels = [0u32; 32 * 32];
+    for y in 0..32 {
+        for x in 0..32 {
+            let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
+            let angle = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0) * 6.0;
+            if (6.0..14.5).contains(&dx.hypot(dy)) && (0.025..0.975).contains(&angle.fract()) {
+                pixels[y * 32 + x] = palette[angle as usize];
+            }
+        }
+    }
+    let mask = [0u8; 128];
+    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr().cast()) }
+}
+
+impl App {
+    fn new(hwnd: HWND, start: Option<PathBuf>) -> Self {
+        let (sender, jobs) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
+        let event_sender = events.clone();
+        let control = Arc::new(Control {
+            generation: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+        });
+        let shared_progress = Arc::new(Mutex::new(None));
+        let worker_control = control.clone();
+        let progress = shared_progress.clone();
+        let address = hwnd.0 as isize;
+        std::thread::Builder::new()
+            .name("disk-scan".into())
+            .spawn(move || {
+                worker(address, jobs, events, progress, worker_control);
+            })
+            .expect("disk worker");
+        Self {
+            hwnd,
+            gfx: None,
+            dpi: 96,
+            width: 0.0,
+            height: 0.0,
+            ru: unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x19,
+            light: view::saved_theme(),
+            by_type: false,
+            drives: Vec::new(),
+            drive_scroll: 0,
+            excluded: HashSet::new(),
+            tree: None,
+            focus: 0,
+            local_files: Vec::new(),
+            preview: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            hidden: HashSet::new(),
+            camera: Camera::default(),
+            chart: Rect::default(),
+            sectors: Vec::new(),
+            shapes: Vec::new(),
+            labels: Vec::new(),
+            hover_sector: None,
+            mouse: (-1.0, -1.0),
+            hits: Vec::new(),
+            menu: None,
+            panel: None,
+            rows: Vec::new(),
+            list_page: 0,
+            query: Vec::new(),
+            search: false,
+            status_override: String::new(),
+            pending: None,
+            progress: Progress::default(),
+            programs: Vec::new(),
+            changes: Vec::new(),
+            previous: HashMap::new(),
+            comparison_root: None,
+            control,
+            request: sender,
+            event_sender,
+            events: receiver,
+            shared_progress,
+            start,
+            details: 0,
+            resize_region: (0, 0, false),
+            press: None,
+            dragged: false,
+        }
+    }
+
+    pub fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
+        if self.ru { ru } else { en }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn ready(&mut self) {
+        let progress = self.shared_progress.lock().unwrap().take();
+        if let Some(update) = progress
+            && self.pending.is_some()
+            && self.control.generation.load(Relaxed) == update.id
+        {
+            self.progress = update.progress;
+            if let Some(preview) = update.preview {
+                self.preview = Some(preview);
+                self.rebuild();
+            }
+        }
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Drives(drives) => {
+                    self.drives = drives;
+                    let path = self.start.take().or_else(|| {
+                        let system = std::env::var("SystemDrive").ok();
+                        self.drives
+                            .iter()
+                            .find(|drive| system.as_deref() == Some(drive.letter().as_str()))
+                            .or_else(|| self.drives.iter().find(|drive| drive.kind == 3))
+                            .map(|d| d.root.clone())
+                    });
+                    if let Some(path) = path {
+                        self.open_root(path);
+                    }
+                }
+                Event::Programs(programs) => self.programs = programs,
+                Event::Scanned(id, tree, drive) if id == self.control.generation.load(Relaxed) => {
+                    self.pending = None;
+                    self.preview = None;
+                    if let Some(drive) = drive
+                        && let Some(current) =
+                            self.drives.iter_mut().find(|item| item.root == drive.root)
+                    {
+                        *current = drive;
+                    }
+                    let old_focus = self.path();
+                    let replacement = self
+                        .tree
+                        .as_ref()
+                        .and_then(|current| current.locate(&tree.root))
+                        .filter(|id| *id != 0 && tree.folder(0).state != State::Unreadable);
+                    if let Some(target) = replacement {
+                        self.tree.as_mut().unwrap().replace_branch(target, tree);
+                    } else if tree.folder(0).state == State::Unreadable && self.tree.is_some() {
+                        self.status_override = self
+                            .t("Не удалось прочитать папку", "Unable to read folder")
+                            .into();
+                    } else {
+                        self.tree = Some(tree);
+                    }
+                    self.focus = old_focus
+                        .as_ref()
+                        .and_then(|p| self.tree.as_ref()?.locate(p))
+                        .unwrap_or(0);
+                    self.collect_changes();
+                    self.local_files.clear();
+                    self.request_details();
+                    self.rebuild();
+                    self.refresh_rows();
+                }
+                Event::Details(generation, id, files)
+                    if generation == self.control.generation.load(Relaxed)
+                        && id == self.details =>
+                {
+                    self.local_files = files;
+                    self.rebuild();
+                    if self.panel == Some(Panel::Folders) {
+                        self.refresh_rows();
+                    }
+                }
+                Event::Uninstalled(path) => {
+                    let _ = self.request.send(Job::Programs);
+                    if let Some(tree) = &self.tree
+                        && path.starts_with(&tree.root)
+                    {
+                        let parent = path
+                            .ancestors()
+                            .skip(1)
+                            .find(|p| p.starts_with(&tree.root) && p.is_dir())
+                            .unwrap_or(&tree.root)
+                            .to_owned();
+                        self.begin_scan(parent, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.invalidate();
+    }
+
+    fn collect_changes(&mut self) {
+        self.changes.clear();
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if let Some(path) = self.comparison_root.take()
+            && let Some(id) = tree.locate(&path)
+        {
+            for child in tree.children(id) {
+                self.previous.entry(tree.path(child)).or_default();
+            }
+        }
+        for (path, old) in self.previous.drain() {
+            let now = tree.locate(&path).map_or(0, |id| tree.folder(id).size);
+            let delta = i128::from(now) - i128::from(old);
+            if delta != 0 {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                self.changes.push(Row {
+                    name,
+                    path,
+                    size: now,
+                    folder: true,
+                    delta: Some(delta),
+                });
+            }
+        }
+        self.changes.sort_unstable_by_key(|row| {
+            std::cmp::Reverse(row.delta.unwrap_or_default().unsigned_abs())
+        });
+    }
+
+    pub fn drive(&self) -> Option<&Drive> {
+        let root = &self.tree.as_ref()?.root;
+        self.drives.iter().find(|drive| &drive.root == root)
+    }
+
+    fn request_details(&mut self) {
+        self.details += 1;
+        if let Some(path) = self.path() {
+            let _ = self.request.send(Job::Details(
+                self.control.generation.load(Relaxed),
+                self.details,
+                path,
+            ));
+        }
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        Some(self.tree.as_ref()?.path(self.focus))
+    }
+
+    fn open_root(&mut self, input: PathBuf) {
+        let input = std::path::absolute(&input).unwrap_or(input);
+        let path = if input.is_file() {
+            input.parent().unwrap_or(&input).to_owned()
+        } else {
+            input
+        };
+        let target = Location::Folder(path.clone());
+        if self.location() == target {
+            if self.pending.is_none() {
+                self.begin_scan(path, true);
+            }
+        } else {
+            self.visit(target);
+        }
+    }
+
+    fn location(&self) -> Location {
+        self.path()
+            .or_else(|| self.pending.clone())
+            .map_or(Location::Summary, Location::Folder)
+    }
+
+    fn visit(&mut self, target: Location) {
+        let current = self.location();
+        if current == target {
+            return;
+        }
+        if let Location::Folder(path) = &target
+            && let Some(tree) = &self.tree
+            && let Some(id) = tree.locate(path)
+            && tree.folder(id).state == State::Link
+        {
+            self.status_override = self
+                .t(
+                    "Ссылки на каталоги пропускаются",
+                    "Directory links are skipped",
+                )
+                .into();
+            return;
+        }
+        self.back.push(current);
+        self.forward.clear();
+        self.show_location(target);
+    }
+
+    fn show_location(&mut self, target: Location) {
+        match target {
+            Location::Folder(path) => self.navigate(path),
+            Location::Summary => {
+                self.cancel();
+                self.status_override.clear();
+                self.menu = None;
+                self.tree = None;
+                self.focus = 0;
+                self.local_files.clear();
+                self.panel = None;
+                self.camera = Camera::default();
+                self.rebuild();
+                self.refresh_rows();
+            }
+        }
+    }
+
+    fn navigate(&mut self, path: PathBuf) {
+        self.menu = None;
+        self.local_files.clear();
+        self.camera = Camera::default();
+        self.status_override.clear();
+        if let Some(id) = self.tree.as_ref().and_then(|tree| tree.locate(&path)) {
+            self.focus = id;
+            if self.pending.is_none() {
+                self.request_details();
+            }
+        } else {
+            self.tree = None;
+            self.focus = 0;
+            self.begin_scan(path, false);
+        }
+        self.rebuild();
+        self.refresh_rows();
+    }
+
+    fn begin_scan(&mut self, path: PathBuf, compare: bool) {
+        self.control.paused.store(false, Relaxed);
+        let generation = self.control.generation.fetch_add(1, Relaxed) + 1;
+        self.status_override.clear();
+        self.progress = Progress::default();
+        if self.preview.take().is_some() {
+            self.rebuild();
+        }
+        self.previous.clear();
+        self.comparison_root = None;
+        if !compare {
+            self.changes.clear();
+        }
+        if compare
+            && let Some(tree) = &self.tree
+            && let Some(id) = tree.locate(&path)
+        {
+            self.comparison_root = Some(path.clone());
+            for id in std::iter::once(id).chain(tree.children(id)) {
+                self.previous.insert(tree.path(id), tree.folder(id).size);
+            }
+        }
+        self.pending = Some(path.clone());
+        let drive = self
+            .drives
+            .iter()
+            .find(|drive| path.starts_with(&drive.root))
+            .cloned();
+        let _ = self.request.send(Job::Scan {
+            id: generation,
+            path,
+            drive,
+            preview: self.tree.is_none(),
+        });
+        self.invalidate();
+    }
+
+    fn cancel(&mut self) {
+        self.control.generation.fetch_add(1, Relaxed);
+        self.control.paused.store(false, Relaxed);
+        self.pending = None;
+        if self.preview.take().is_some() {
+            self.rebuild();
+        }
+        self.previous.clear();
+        self.comparison_root = None;
+        self.status_override = self.t("Сканирование отменено", "Scan cancelled").into();
+    }
+
+    fn rebuild(&mut self) {
+        self.chart = Rail::new(self.width, self.height).chart;
+        self.shapes.clear();
+        self.labels.clear();
+        self.hover_sector = None;
+        self.sectors = self
+            .chart_tree()
+            .map(|tree| {
+                let (_, _, radius) = self.camera.geometry(self.chart);
+                chart::build(tree, self.focus, &self.local_files, &self.hidden, radius)
+            })
+            .unwrap_or_default();
+    }
+
+    pub fn chart_tree(&self) -> Option<&Tree> {
+        self.tree.as_ref().or(self.preview.as_ref())
+    }
+
+    pub fn entry_path(&self, entry: Entry) -> Option<PathBuf> {
+        let tree = self.chart_tree()?;
+        Some(match entry {
+            Entry::Folder(id) => tree.path(id),
+            Entry::TopFile(index) => tree.file_path(tree.files.get(index)?),
+            Entry::LocalFile(index) => tree
+                .path(self.focus)
+                .join(&self.local_files.get(index)?.name),
+            Entry::Other => return None,
+        })
+    }
+
+    pub fn entry_info(&self, entry: Entry) -> (String, u64) {
+        let Some(tree) = self.chart_tree() else {
+            return (String::new(), 0);
+        };
+        match entry {
+            Entry::Folder(id) => (tree.name(id), tree.folder(id).size),
+            Entry::TopFile(i) => (
+                tree.files[i].name.to_string_lossy().into_owned(),
+                tree.files[i].size,
+            ),
+            Entry::LocalFile(i) => (
+                self.local_files[i].name.to_string_lossy().into_owned(),
+                self.local_files[i].size,
+            ),
+            Entry::Other => (self.t("Другие файлы", "Other files").into(), 0),
+        }
+    }
+
+    fn refresh_rows(&mut self) {
+        self.list_page = 0;
+        self.rows.clear();
+        let (Some(panel), Some(tree)) = (self.panel, &self.tree) else {
+            return;
+        };
+        if panel == Panel::Changes {
+            self.rows = self.changes.clone();
+            return;
+        }
+        let needle = String::from_utf16_lossy(&self.query).to_lowercase();
+        let search = panel == Panel::Search;
+        if search && needle.trim().is_empty() {
+            return;
+        }
+        let mut rows = Vec::new();
+        if panel == Panel::Folders || search {
+            let ids: Box<dyn Iterator<Item = u32>> = if search {
+                Box::new(tree.reachable(self.focus).skip(1))
+            } else {
+                Box::new(tree.children(self.focus))
+            };
+            for id in ids {
+                let name = tree.name(id);
+                if search && !name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                rows.push(Row {
+                    path: tree.path(id),
+                    name,
+                    size: tree.folder(id).size,
+                    folder: true,
+                    delta: None,
+                });
+                if rows.len() == 2048 {
+                    break;
+                }
+            }
+        }
+        let focused_path = tree.path(self.focus);
+        if panel != Panel::Folders {
+            for file in &tree.files {
+                let name = file.name.to_string_lossy();
+                if search && !name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let path = tree.file_path(file);
+                if path.starts_with(&focused_path) {
+                    rows.push(Row {
+                        name: name.into_owned(),
+                        path,
+                        size: file.size,
+                        folder: false,
+                        delta: None,
+                    });
+                }
+            }
+        }
+        if panel == Panel::Folders || search {
+            for file in &self.local_files {
+                let name = file.name.to_string_lossy();
+                if search && !name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let path = focused_path.join(&file.name);
+                if search && rows.iter().any(|row| row.path == path) {
+                    continue;
+                }
+                rows.push(Row {
+                    name: name.into_owned(),
+                    path,
+                    size: file.size,
+                    folder: false,
+                    delta: None,
+                });
+            }
+        }
+        rows.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        rows.truncate(2048);
+        self.rows = rows;
+    }
+
+    fn show_menu(&mut self, x: f32, y: f32, items: Vec<(String, Action, bool)>) {
+        self.menu = Some(Menu {
+            x,
+            y,
+            items: items
+                .into_iter()
+                .map(|(text, action, danger)| MenuItem {
+                    text,
+                    action,
+                    danger,
+                })
+                .collect(),
+            hover: None,
+        });
+    }
+
+    fn context(&mut self, path: PathBuf, x: f32, y: f32) {
+        use Action::*;
+        let folder = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.locate(&path).map(|id| t.folder(id)));
+        let regular = folder.is_some_and(|item| item.state != State::Link);
+        let mut items = Vec::new();
+        if regular {
+            let toggle = if self.hidden.contains(&path) {
+                self.t("Показать содержимое", "Show contents")
+            } else {
+                self.t("Скрыть содержимое", "Hide contents")
+            };
+            items.extend([
+                (
+                    self.t("Открыть на диаграмме", "Open in chart").into(),
+                    Enter(path.clone()),
+                    false,
+                ),
+                (toggle.into(), ToggleHidden(path.clone()), false),
+                (
+                    self.t("Пересканировать", "Rescan").into(),
+                    Rescan(path.clone()),
+                    false,
+                ),
+            ]);
+        }
+        items.extend([
+            (self.t("Открыть", "Open").into(), Open(path.clone()), false),
+            (
+                self.t("Показать в Проводнике", "Show in Explorer").into(),
+                Reveal(path.clone()),
+                false,
+            ),
+            (
+                self.t("Копировать путь", "Copy path").into(),
+                Copy(path.clone()),
+                false,
+            ),
+            (
+                self.t("Свойства", "Properties").into(),
+                Properties(path.clone()),
+                false,
+            ),
+        ]);
+        if regular || folder.is_none() {
+            let selected = if regular {
+                &path
+            } else {
+                path.parent().unwrap_or(&path)
+            };
+            for id in programs::matches(&self.programs, selected)
+                .into_iter()
+                .take(6)
+            {
+                items.push((
+                    format!(
+                        "{} {}",
+                        self.t("Деинсталлировать", "Uninstall"),
+                        self.programs[id].name
+                    ),
+                    Uninstall(Box::new(self.programs[id].clone())),
+                    true,
+                ));
+            }
+        }
+        if self.can_delete(&path) {
+            items.push((
+                self.t("Переместить в корзину", "Move to Recycle Bin")
+                    .into(),
+                Recycle(path.clone()),
+                true,
+            ));
+            items.push((
+                self.t("Удалить навсегда", "Delete permanently").into(),
+                Delete(path),
+                true,
+            ));
+        }
+        self.show_menu(x, y, items);
+    }
+
+    fn settings(&mut self) {
+        use Action::*;
+        let theme = if self.light {
+            self.t("Тёмная тема", "Dark theme")
+        } else {
+            self.t("Светлая тема", "Light theme")
+        };
+        let palette = if self.by_type {
+            self.t("Цвет по папкам", "Color by folder")
+        } else {
+            self.t("Цвет по типам файлов", "Color by file type")
+        };
+        let mut options = vec![
+            (theme.into(), Theme, false),
+            (palette.into(), Color, false),
+            (
+                self.t("Папки и файлы", "Folders and files").into(),
+                Folders,
+                false,
+            ),
+            (self.t("Что выросло?", "What grew?").into(), Changes, false),
+            (self.t("Экспорт CSV…", "Export CSV…").into(), Export, false),
+            (
+                self.t("Меню Проводника", "Explorer context menu").into(),
+                ExplorerIntegration,
+                false,
+            ),
+        ];
+        if self.pending.is_some() {
+            let label = if self.control.paused.load(Relaxed) {
+                self.t("Продолжить обход", "Resume scan")
+            } else {
+                self.t("Пауза обхода", "Pause scan")
+            };
+            options.push((label.into(), Pause, false));
+            options.push((
+                self.t("Отменить сканирование", "Cancel scan").into(),
+                Cancel,
+                false,
+            ));
+        }
+        self.show_menu(self.width - 300.0, 42.0, options);
+    }
+
+    fn zoom(&mut self, factor: f32, anchor: (f32, f32)) {
+        self.camera.scale_at(factor, anchor.0, anchor.1, self.chart);
+        self.rebuild();
+    }
+
+    fn set_panel(&mut self, panel: Panel) {
+        self.panel = (self.panel != Some(panel)).then_some(panel);
+        self.refresh_rows();
+    }
+
+    fn error<T>(&self, result: Result<T>) {
+        if let Err(error) = result {
+            shell::message(Some(self.hwnd), "Scanner RS", &error.to_string());
+        }
+    }
+
+    fn can_delete(&self, path: &Path) -> bool {
+        path.parent().is_some()
+            && self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| path != tree.root && path.starts_with(&tree.root))
+    }
+
+    fn delete(&mut self, path: PathBuf, recycle: bool) {
+        let title = if recycle {
+            self.t("Переместить в корзину?", "Move to Recycle Bin?")
+        } else {
+            self.t("Удалить безвозвратно?", "Delete permanently?")
+        };
+        if !self.can_delete(&path) || !shell::confirm(self.hwnd, title, &path.display().to_string())
+        {
+            return;
+        }
+        match shell::delete(self.hwnd, &path, recycle) {
+            Ok(true) => {
+                if let Some(parent) = path.parent() {
+                    self.begin_scan(parent.to_owned(), true);
+                }
+            }
+            result => self.error(result),
+        }
+    }
+
+    fn uninstall(&mut self, program: &programs::Program) {
+        let question = format!(
+            "{}\n{}\n{}\n\n\"{}\" {}",
+            program.name,
+            program.publisher,
+            program.location.display(),
+            program.command.exe.display(),
+            program.command.arguments
+        );
+        if !shell::confirm(
+            self.hwnd,
+            self.t("Запустить деинсталлятор?", "Start uninstaller?"),
+            &question,
+        ) {
+            return;
+        }
+        match shell::uninstall(self.hwnd, &program.command) {
+            Ok(Some(process)) => {
+                let address = self.hwnd.0 as isize;
+                let handle = process.0 as isize;
+                let location = program.location.clone();
+                let send = self.event_sender.clone();
+                std::thread::spawn(move || {
+                    let process = HANDLE(handle as *mut _);
+                    unsafe {
+                        WaitForSingleObject(process, INFINITE);
+                        let _ = CloseHandle(process);
+                    }
+                    let _ = send.send(Event::Uninstalled(location));
+                    wake(address);
+                });
+            }
+            Ok(None) => {
+                self.status_override = self
+                    .t(
+                        "Деинсталлятор запущен. Обновите папку после завершения.",
+                        "Uninstaller started. Refresh the folder when it finishes.",
+                    )
+                    .into()
+            }
+            Err(error) => self.error::<()>(Err(error)),
+        }
+    }
+
+    fn export(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let Ok(destination) = shell::csv_dialog(self.hwnd) else {
+            return;
+        };
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let file = std::fs::File::create(destination)?;
+            let mut writer = std::io::BufWriter::new(file);
+            writer.write_all(&[0xef, 0xbb, 0xbf])?;
+            writeln!(writer, "Path,Bytes,Files")?;
+            for id in tree.reachable(self.focus) {
+                let path = tree.path(id).to_string_lossy().replace('"', "\"\"");
+                let node = tree.folder(id);
+                writeln!(writer, "\"{path}\",{},{}", node.size, node.files)?;
+            }
+            writer.flush()
+        })();
+        if let Err(error) = result {
+            shell::message(Some(self.hwnd), "Scanner RS", &error.to_string());
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        use Action::*;
+        match action {
+            Back => {
+                if let Some(target) = self.back.pop() {
+                    self.forward.push(self.location());
+                    self.show_location(target);
+                }
+            }
+            Forward => {
+                if let Some(target) = self.forward.pop() {
+                    self.back.push(self.location());
+                    self.show_location(target);
+                }
+            }
+            Up => {
+                if let Some(path) = self.path().and_then(|p| p.parent().map(Path::to_owned)) {
+                    self.visit(Location::Folder(path));
+                }
+            }
+            Refresh => {
+                if let Some(path) = self.path().or_else(|| self.pending.clone()) {
+                    self.begin_scan(path, true);
+                }
+            }
+            Pick => {
+                if let Ok(path) = shell::folder_dialog(self.hwnd) {
+                    self.open_root(path);
+                }
+            }
+            Search => {
+                self.search = true;
+                self.panel = Some(Panel::Search);
+                self.refresh_rows();
+            }
+            Summary => self.visit(Location::Summary),
+            Drive(index) => {
+                if let Some(drive) = self.drives.get(index) {
+                    self.open_root(drive.root.clone());
+                }
+            }
+            Programs => self.error(shell::launch(
+                self.hwnd,
+                "open",
+                Path::new("appwiz.cpl"),
+                "",
+                false,
+            )),
+            Bin => self.error(shell::launch(
+                self.hwnd,
+                "open",
+                Path::new("explorer.exe"),
+                "shell:RecycleBinFolder",
+                false,
+            )),
+            EmptyBin => {
+                let result = shell::empty_bin(self.hwnd);
+                if result.is_ok()
+                    && let Some(root) = self.tree.as_ref().map(|tree| tree.root.clone())
+                {
+                    self.begin_scan(root, true);
+                }
+                self.error(result);
+            }
+            Settings => self.settings(),
+            Min => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            Max => unsafe {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if IsZoomed(self.hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+                self.resize();
+            },
+            Close => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            Minus | Plus => {
+                let (x, y, _) = self.camera.geometry(self.chart);
+                self.zoom(if matches!(action, Plus) { 1.25 } else { 0.8 }, (x, y));
+            }
+            Fit => {
+                self.camera = Camera::default();
+                self.rebuild();
+            }
+            TogglePanel => self.set_panel(Panel::Files),
+            Folders => self.set_panel(Panel::Folders),
+            Page(delta) => {
+                let last = self.rows.len().saturating_sub(1) / view::page_size(self.height);
+                self.list_page = self
+                    .list_page
+                    .saturating_add_signed(delta as isize)
+                    .min(last);
+            }
+            Enter(path) => self.visit(Location::Folder(path)),
+            ToggleHidden(path) => {
+                if !self.hidden.remove(&path) {
+                    self.hidden.insert(path);
+                }
+                self.rebuild();
+            }
+            Rescan(path) => self.begin_scan(path, true),
+            Open(path) => self.error(shell::launch(self.hwnd, "open", &path, "", false)),
+            Reveal(path) => self.error(shell::reveal(self.hwnd, &path)),
+            Copy(path) => match shell::copy(self.hwnd, &path) {
+                Ok(()) => self.status_override = self.t("Путь скопирован", "Path copied").into(),
+                Err(err) => self.error::<()>(Err(err)),
+            },
+            Properties(path) => {
+                self.error(shell::launch(self.hwnd, "properties", &path, "", false))
+            }
+            Recycle(path) => self.delete(path, true),
+            Delete(path) => self.delete(path, false),
+            Uninstall(program) => self.uninstall(&program),
+            ToggleSummary(index) => {
+                if let Some(drive) = self.drives.get(index)
+                    && !self.excluded.remove(&drive.root)
+                {
+                    self.excluded.insert(drive.root.clone());
+                }
+            }
+            Pause if self.pending.is_some() => {
+                self.control.paused.fetch_xor(true, Relaxed);
+            }
+            Cancel if self.pending.is_some() => self.cancel(),
+            Theme => {
+                self.light = !self.light;
+                view::save_theme(self.light);
+            }
+            Color => {
+                self.by_type = !self.by_type;
+                self.rebuild();
+            }
+            Export => self.export(),
+            Changes => self.set_panel(Panel::Changes),
+            ExplorerIntegration => match shell::toggle_explorer() {
+                Ok(enabled) => {
+                    self.status_override = if enabled {
+                        self.t(
+                            "Scanner RS добавлен в меню Проводника",
+                            "Scanner RS added to Explorer",
+                        )
+                    } else {
+                        self.t("Команда удалена из Проводника", "Explorer command removed")
+                    }
+                    .into()
+                }
+                Err(err) => self.error::<()>(Err(err)),
+            },
+            _ => {}
+        }
+        self.invalidate();
+    }
+
+    fn point(&self, value: LPARAM) -> (f32, f32) {
+        let scale = 96.0 / self.dpi as f32;
+        (
+            (value.0 as i16) as f32 * scale,
+            ((value.0 >> 16) as i16) as f32 * scale,
+        )
+    }
+
+    fn left(&mut self, x: f32, y: f32) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(index) = view::menu_hit(&menu, self.width, self.height, x, y) {
+                self.act(menu.items[index].action.clone());
+            }
+            self.invalidate();
+            return;
+        }
+        if let Some(hit) = self.hits.iter().rev().find(|hit| hit.rect.contains(x, y)) {
+            let action = hit.action.clone();
+            if !matches!(action, Action::Search) {
+                self.search = false;
+            }
+            self.act(action);
+            return;
+        }
+        self.search = false;
+        if self.preview.is_some() {
+            self.invalidate();
+            return;
+        }
+        if let Some(index) = self.camera.locate(&self.sectors, self.chart, x, y) {
+            let entry = self.sectors[index].entry;
+            if let Some(path) = self.entry_path(entry) {
+                if matches!(entry, Entry::Folder(_)) {
+                    self.act(Action::Enter(path));
+                } else {
+                    self.context(path, x, y);
+                }
+            } else {
+                self.set_panel(Panel::Folders);
+            }
+        } else if self.chart.contains(x, y) {
+            let (cx, cy, radius) = self.camera.geometry(self.chart);
+            if (cx - x).hypot(cy - y) < radius * chart::CENTER && self.focus != 0 {
+                self.act(Action::Up);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn right(&mut self, x: f32, y: f32) {
+        use Action::*;
+        self.mouse = (x, y);
+        if let Some(hit) = self.hits.iter().rev().find(|hit| hit.rect.contains(x, y)) {
+            match &hit.action {
+                Drive(index) => {
+                    let label = if self.excluded.contains(&self.drives[*index].root) {
+                        self.t("Включить в обзор", "Include in overview")
+                    } else {
+                        self.t("Исключить из обзора", "Exclude from overview")
+                    };
+                    self.show_menu(
+                        x,
+                        y,
+                        vec![
+                            (label.into(), ToggleSummary(*index), false),
+                            (
+                                self.t("Открыть или обновить диск", "Open or refresh drive")
+                                    .into(),
+                                Drive(*index),
+                                false,
+                            ),
+                        ],
+                    );
+                }
+                Open(path) | Enter(path) => self.context(path.clone(), x, y),
+                Bin => self.show_menu(
+                    x,
+                    y,
+                    vec![
+                        (
+                            self.t("Открыть корзину", "Open Recycle Bin").into(),
+                            Bin,
+                            false,
+                        ),
+                        (
+                            self.t("Очистить корзину…", "Empty Recycle Bin…").into(),
+                            EmptyBin,
+                            true,
+                        ),
+                    ],
+                ),
+                _ => {}
+            }
+        } else if self.preview.is_some() {
+            return;
+        } else if let Some(index) = self.camera.locate(&self.sectors, self.chart, x, y) {
+            if let Some(path) = self.entry_path(self.sectors[index].entry) {
+                self.context(path, x, y);
+            }
+        } else if self.chart.contains(x, y)
+            && let Some(path) = self.path()
+        {
+            self.context(path, x, y);
+        }
+        self.invalidate();
+    }
+
+    fn key(&mut self, key: u16) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if ctrl && key == b'F' as u16 {
+            self.act(Action::Search);
+            return true;
+        }
+        if ctrl && key == b'O' as u16 {
+            self.act(Action::Pick);
+            return true;
+        }
+        if let Some(menu) = &mut self.menu {
+            if key == VK_ESCAPE.0 {
+                self.menu = None;
+            } else if key == VK_DOWN.0 {
+                menu.hover = Some(menu.hover.map_or(0, |i| (i + 1) % menu.items.len()));
+            } else if key == VK_UP.0 {
+                menu.hover = Some(menu.hover.map_or(menu.items.len() - 1, |i| {
+                    (i + menu.items.len() - 1) % menu.items.len()
+                }));
+            } else if key == VK_RETURN.0
+                && let Some(i) = menu.hover
+            {
+                let action = menu.items[i].action.clone();
+                self.menu = None;
+                self.act(action);
+            }
+            self.invalidate();
+            return true;
+        }
+        if self.search && key == VK_BACK.0 {
+            if self
+                .query
+                .pop()
+                .is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit))
+                && self
+                    .query
+                    .last()
+                    .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+            {
+                self.query.pop();
+            }
+            self.delay_search();
+            return true;
+        }
+        if self.search && ctrl && key == b'A' as u16 {
+            self.query.clear();
+            self.delay_search();
+            return true;
+        }
+        if self.search && key == VK_RETURN.0 {
+            self.refresh_rows();
+            if let Some(row) = self.rows.first() {
+                let action = if row.folder {
+                    Action::Enter(row.path.clone())
+                } else {
+                    Action::Open(row.path.clone())
+                };
+                self.search = false;
+                self.act(action);
+            }
+            return true;
+        }
+        let action = match key {
+            k if k == VK_F5.0 => Action::Refresh,
+            k if k == VK_ESCAPE.0 => {
+                if self.search || self.panel.is_some() {
+                    self.search = false;
+                    self.panel = None;
+                    self.invalidate();
+                    return true;
+                }
+                Action::Cancel
+            }
+            _ if self.search => return false,
+            k if k == VK_BACK.0 => Action::Up,
+            k if k == VK_OEM_PLUS.0 || k == VK_ADD.0 => Action::Plus,
+            k if k == VK_OEM_MINUS.0 || k == VK_SUBTRACT.0 => Action::Minus,
+            k if k == b'0' as u16 => Action::Fit,
+            k if k == VK_DELETE.0 => {
+                let Some(path) = self
+                    .hover_sector
+                    .and_then(|id| self.entry_path(self.sectors[id].entry))
+                else {
+                    return true;
+                };
+                if shift {
+                    Action::Delete(path)
+                } else {
+                    Action::Recycle(path)
+                }
+            }
+            _ => return false,
+        };
+        self.act(action);
+        true
+    }
+
+    fn delay_search(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), SEARCH_DELAY, 140, None);
+        }
+        self.invalidate();
+    }
+
+    fn resize(&mut self) {
+        unsafe {
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut client);
+            self.dpi = GetDpiForWindow(self.hwnd).max(96);
+            let inverse = 96.0 / self.dpi as f32;
+            self.width = client.right as f32 * inverse;
+            self.height = client.bottom as f32 * inverse;
+            if let Some(gfx) = &self.gfx
+                && gfx
+                    .resize(
+                        client.right.max(1) as u32,
+                        client.bottom.max(1) as u32,
+                        self.dpi,
+                    )
+                    .is_err()
+            {
+                self.gfx = None;
+            }
+            if !view::native_rounding(self.hwnd) {
+                let mut frame = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut frame);
+                let zoomed = IsZoomed(self.hwnd).as_bool();
+                let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+                if self.resize_region != (width, height, zoomed) {
+                    self.resize_region = (width, height, zoomed);
+                    let radius = 23 * self.dpi as i32 / 96;
+                    let region = if zoomed {
+                        None
+                    } else {
+                        Some(CreateRoundRectRgn(
+                            0,
+                            0,
+                            width + 1,
+                            height + 1,
+                            radius,
+                            radius,
+                        ))
+                    };
+                    if SetWindowRgn(self.hwnd, region, true) == 0
+                        && let Some(region) = region
+                    {
+                        let _ = DeleteObject(HGDIOBJ(region.0));
+                    }
+                }
+            }
+        }
+        self.camera.clamp(self.chart);
+        self.rebuild();
+        self.invalidate();
+    }
+
+    fn paint(&mut self) {
+        let mut ps = PAINTSTRUCT::default();
+        unsafe {
+            BeginPaint(self.hwnd, &mut ps);
+        }
+        let scale = self.dpi as f32 / 96.0;
+        if self.gfx.is_none() {
+            self.gfx = Graphics::new(
+                self.hwnd,
+                (self.width * scale) as u32,
+                (self.height * scale) as u32,
+                self.dpi,
+            )
+            .ok();
+        }
+        if let Some(mut gfx) = self.gfx.take() {
+            if view::paint(self, &mut gfx).is_ok() {
+                self.gfx = Some(gfx);
+            } else {
+                self.shapes.clear();
+                self.labels.clear();
+            }
+        }
+        unsafe {
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    fn nonclient(&self, l: LPARAM) -> LRESULT {
+        let scale = self.dpi as f32 / 96.0;
+        let mut point = POINT {
+            x: l.0 as i16 as i32,
+            y: (l.0 >> 16) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut point);
+        }
+        let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+        if !unsafe { IsZoomed(self.hwnd) }.as_bool() {
+            let (left, right, top, bottom) = (
+                x < 6.0,
+                x > self.width - 6.0,
+                y < 5.0,
+                y > self.height - 6.0,
+            );
+            let edge = match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            };
+            if edge != HTCLIENT {
+                return LRESULT(edge as isize);
+            }
+        }
+        LRESULT(if y < 40.0 && x < self.width - 176.0 {
+            HTCAPTION
+        } else {
+            HTCLIENT
+        } as isize)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.control.generation.fetch_add(1, Relaxed);
+        self.control.paused.store(false, Relaxed);
+    }
+}
+
+pub struct Rail {
+    pub width: f32,
+    pub chart: Rect,
+}
+
+impl Rail {
+    pub fn new(width: f32, height: f32) -> Self {
+        let left = (width * 0.182).clamp(154.0, 230.0);
+        Self {
+            width: left,
+            chart: Rect::new(left + 8.0, 92.0, width - left - 16.0, height - 146.0),
+        }
+    }
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE {
+        if w.0 != 0 && unsafe { IsZoomed(hwnd) }.as_bool() {
+            unsafe {
+                let args = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi)
+                    .as_bool()
+                {
+                    args.rgrc[0] = mi.rcWork;
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_NCACTIVATE && !unsafe { IsIconic(hwnd) }.as_bool() {
+        // Keep default activation handling without repainting the custom frame.
+        return unsafe { DefWindowProcW(hwnd, msg, w, LPARAM(-1)) };
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_DESTROY {
+        unsafe {
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
+    let handled = APP.with(|app| {
+        let Ok(mut state) = app.try_borrow_mut() else {
+            if msg == WORK_READY {
+                DEFERRED_READY.set(true);
+            }
+            return None;
+        };
+        let app = state.as_mut()?;
+        Some(match msg {
+            BEGIN => {
+                let _ = app.request.send(Job::Drives);
+                let _ = app.request.send(Job::Programs);
+                LRESULT(0)
+            }
+            WORK_READY => {
+                app.ready();
+                LRESULT(0)
+            }
+            WM_NCHITTEST => app.nonclient(l),
+            WM_SIZE => {
+                if w.0 != SIZE_MINIMIZED as usize {
+                    app.resize();
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let suggested = unsafe { *(l.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                app.resize();
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let dimensions = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+                dimensions.ptMinTrackSize = POINT {
+                    x: 620 * app.dpi as i32 / 96,
+                    y: 440 * app.dpi as i32 / 96,
+                };
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                app.paint();
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                app.press = Some(app.point(l));
+                app.mouse = app.point(l);
+                app.dragged = false;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let was_pressed = app.press.take().is_some();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if was_pressed && !app.dragged {
+                    let (x, y) = app.point(l);
+                    app.left(x, y);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                app.press = None;
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = app.point(l);
+                app.right(x, y);
+                LRESULT(0)
+            }
+            WM_XBUTTONUP | WM_NCXBUTTONUP => {
+                let action = match (w.0 >> 16) as u16 {
+                    XBUTTON1 => Action::Back,
+                    XBUTTON2 => Action::Forward,
+                    _ => return None,
+                };
+                app.act(action);
+                LRESULT(1)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = app.point(l);
+                if let Some((px, py)) = app.press {
+                    let on_control = app.hits.iter().any(|hit| hit.rect.contains(px, py));
+                    if app.menu.is_none()
+                        && !on_control
+                        && app.camera.zoom > 1.0
+                        && app.chart.contains(px, py)
+                        && (app.dragged || (x - px).hypot(y - py) > 4.0)
+                    {
+                        app.dragged = true;
+                        app.camera.pan.0 += x - app.mouse.0;
+                        app.camera.pan.1 += y - app.mouse.1;
+                        app.camera.clamp(app.chart);
+                        app.shapes.clear();
+                        app.labels.clear();
+                    }
+                }
+                if let Some(menu) = &mut app.menu {
+                    menu.hover = view::menu_hit(menu, app.width, app.height, x, y);
+                }
+                app.hover_sector = if app.preview.is_none()
+                    && app.menu.is_none()
+                    && !app.hits.iter().any(|hit| hit.rect.contains(x, y))
+                {
+                    app.camera.locate(&app.sectors, app.chart, x, y)
+                } else {
+                    None
+                };
+                if app.mouse != (x, y) {
+                    app.mouse = (x, y);
+                    app.invalidate();
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT {
+                    x: l.0 as i16 as i32,
+                    y: (l.0 >> 16) as i16 as i32,
+                };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut p);
+                }
+                let factor = 96.0 / app.dpi as f32;
+                let (x, y) = (p.x as f32 * factor, p.y as f32 * factor);
+                let delta = (w.0 >> 16) as i16;
+                if app.panel.is_some() && view::panel_rect(app.width, app.height).contains(x, y) {
+                    app.act(Action::Page(if delta < 0 { 1 } else { -1 }));
+                } else if x < Rail::new(app.width, app.height).width {
+                    let slots = view::drive_slots(app.height);
+                    app.drive_scroll = app
+                        .drive_scroll
+                        .saturating_add_signed(if delta < 0 { 1 } else { -1 })
+                        .min(app.drives.len().saturating_sub(slots));
+                    app.invalidate();
+                } else if app.chart.contains(x, y) {
+                    app.zoom(1.25f32.powf(f32::from(delta) / 120.0), (x, y));
+                    app.invalidate();
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if app.key(w.0 as u16) => LRESULT(0),
+            WM_SYSKEYDOWN if w.0 as u16 == VK_LEFT.0 => {
+                app.act(Action::Back);
+                LRESULT(0)
+            }
+            WM_SYSKEYDOWN if w.0 as u16 == VK_RIGHT.0 => {
+                app.act(Action::Forward);
+                LRESULT(0)
+            }
+            WM_CHAR if app.search && w.0 >= 32 && w.0 <= 0xffff => {
+                if app.query.len() < 256 {
+                    app.query.push(w.0 as u16);
+                    app.delay_search();
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == SEARCH_DELAY => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), SEARCH_DELAY);
+                }
+                app.refresh_rows();
+                app.invalidate();
+                LRESULT(0)
+            }
+            _ => return None,
+        })
+    });
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_buttons_move_through_history_and_new_navigation_discards_forward() {
+        let hwnd = HWND(-1isize as *mut _);
+        APP.with(|app| app.replace(Some(App::new(hwnd, None))));
+        let path = |name| std::env::temp_dir().join(name);
+        let visit = |name| {
+            APP.with_borrow_mut(|app| app.as_mut().unwrap().act(Action::Enter(path(name))));
+        };
+        let pending = || APP.with_borrow(|app| app.as_ref().unwrap().pending.clone());
+        let click = |button| {
+            let result = unsafe {
+                procedure(
+                    hwnd,
+                    WM_XBUTTONUP,
+                    WPARAM(usize::from(button) << 16),
+                    LPARAM(0),
+                )
+            };
+            assert_eq!(result.0, 1);
+        };
+
+        visit("scanner-history-first");
+        visit("scanner-history-second");
+        click(XBUTTON1);
+        assert_eq!(pending(), Some(path("scanner-history-first")));
+        click(XBUTTON2);
+        assert_eq!(pending(), Some(path("scanner-history-second")));
+        click(XBUTTON1);
+        click(XBUTTON1);
+        assert_eq!(pending(), None);
+        visit("scanner-history-third");
+        click(XBUTTON2);
+        assert_eq!(pending(), Some(path("scanner-history-third")));
+        APP.with(|app| app.replace(None));
+    }
+}
