@@ -2,6 +2,8 @@
 
 Нативный анализатор дискового пространства для Windows 10 и 11 x64. Диаграмма показывает размеры папок концентрическими кольцами. За основу поведения взят Scanner 2.13 Стеффена Герлаха. Интерфейс разработан по согласованному мокапу.
 
+![Окно Scanner RS](assets/scanner-window.png)
+
 ## Запуск
 
 Скачайте [ScannerRS.exe](https://github.com/den-craft/ScannerRS/releases/latest/download/ScannerRS.exe) и запустите его двойным щелчком.
