@@ -1,3 +1,5 @@
+mod storage;
+
 use crate::wide;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -7,14 +9,22 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::core::PCWSTR;
 
 pub const NONE: u32 = u32::MAX;
 const TOP_FILES: usize = 4096;
 const FILES_IN_FOLDER: usize = 160;
+const PARALLEL_THRESHOLD: usize = 16;
+const READ_AHEAD: usize = 4;
+const BATCH_SIZE: usize = 512;
 
 #[derive(Clone)]
 pub struct Drive {
@@ -192,6 +202,27 @@ impl Tree {
         }
         let mut path = self.root.clone();
         path.extend(parts.into_iter().rev().map(OsString::from_wide));
+        path
+    }
+
+    // Keep names in their native UTF-16 representation until the UI needs a PathBuf.
+    fn scan_path(&self, root: &[u16], mut id: u32, parts: &mut Vec<u32>) -> Vec<u16> {
+        let mut len = root.len();
+        while id != 0 {
+            let folder = self.folder(id);
+            len += 1 + usize::from(folder.len);
+            parts.push(id);
+            id = folder.parent;
+        }
+        let mut path = Vec::with_capacity(len);
+        path.extend_from_slice(&root[..root.len() - 1]);
+        while let Some(part) = parts.pop() {
+            if path.last() != Some(&SLASH) {
+                path.push(SLASH);
+            }
+            path.extend_from_slice(self.name_units(part));
+        }
+        path.push(0);
         path
     }
 
@@ -377,7 +408,25 @@ pub fn scan(
     control: &Control,
     generation: u64,
     preview: bool,
+    progress: impl FnMut(Progress, Option<Tree>),
+) -> Option<Tree> {
+    scan_with_readers(
+        path,
+        control,
+        generation,
+        preview,
+        progress,
+        storage::reader_count,
+    )
+}
+
+fn scan_with_readers(
+    path: PathBuf,
+    control: &Control,
+    generation: u64,
+    preview: bool,
     mut progress: impl FnMut(Progress, Option<Tree>),
+    reader_count: fn(&Path) -> usize,
 ) -> Option<Tree> {
     if !control.active(generation) {
         return None;
@@ -400,11 +449,11 @@ pub fn scan(
         return Some(tree);
     }
     let mut heap = BinaryHeap::new();
-    let mut reader = DirectoryReader::default();
+    let root = long_path(&tree.root);
     let (mut total_files, mut total_bytes) = (0u64, 0u64);
     let mut last = Instant::now();
     let mut preview_sent = false;
-    let mut update = |tree: &Tree, heap: &BinaryHeap<Reverse<File>>, path: &Path, files, bytes| {
+    let mut update = |tree: &Tree, heap: &BinaryHeap<Reverse<File>>, id, files, bytes| {
         let show_first_preview = preview && !preview_sent && bytes > 0;
         if !show_first_preview && last.elapsed() < Duration::from_millis(250) {
             return;
@@ -427,56 +476,92 @@ pub fn scan(
             Progress {
                 files,
                 bytes,
-                path: path.to_owned(),
+                path: tree.path(id),
             },
             snapshot,
         );
         last = Instant::now();
     };
-    let mut index = 0;
-    while index < tree.folders.len() {
-        if !control.active(generation) {
-            return None;
-        }
-        let id = index as u32;
-        index += 1;
-        if tree.folder(id).state == State::Link {
-            continue;
-        }
-        let path = tree.path(id);
-        let mut entries = 0u32;
-        let result = reader.read(&path, |name, attr, size, approximate| {
-            entries = entries.wrapping_add(1);
-            if entries.is_multiple_of(128) {
-                if !control.active(generation) {
-                    return false;
-                }
-                update(&tree, &heap, &path, total_files, total_bytes);
+    thread::scope(|scope| {
+        let mut reader = DirectoryReader::default();
+        let mut parts = Vec::new();
+        let mut readers = Vec::new();
+        let mut tried_parallel = false;
+        let mut queued = 0;
+        let mut index = 0;
+        while index < tree.folders.len() {
+            if !control.active(generation) {
+                return None;
             }
-            if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                    tree.add(id, name, State::Link);
-                    tree.incomplete = true;
+            if !tried_parallel && tree.folders.len() - index >= PARALLEL_THRESHOLD {
+                tried_parallel = true;
+                queued = index;
+                let count = reader_count(&tree.root);
+                if count > 1 {
+                    readers.extend(
+                        (0..count).filter_map(|_| ReadAhead::start(scope, control, generation)),
+                    );
                 }
-            } else if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                tree.add(id, name, State::Normal);
+            }
+            // Consume in discovery order so folder IDs and ties in the largest-files
+            // list stay deterministic. Each reader has at most READ_AHEAD jobs.
+            let end = tree.folders.len().min(index + READ_AHEAD * readers.len());
+            while !readers.is_empty() && queued < end {
+                let id = queued as u32;
+                if tree.folder(id).state != State::Link {
+                    let path = tree.scan_path(&root, id, &mut parts);
+                    readers[queued % readers.len()].jobs.send(path).ok()?;
+                }
+                queued += 1;
+            }
+            let id = index as u32;
+            index += 1;
+            if tree.folder(id).state == State::Link {
+                continue;
+            }
+            let path = readers
+                .is_empty()
+                .then(|| tree.scan_path(&root, id, &mut parts));
+            let mut entries = 0u32;
+            let entry = |name: &[u16], attr, size, approximate| {
+                entries = entries.wrapping_add(1);
+                if entries.is_multiple_of(128) {
+                    if !control.active(generation) {
+                        return false;
+                    }
+                    update(&tree, &heap, id, total_files, total_bytes);
+                }
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                        tree.add(id, name, State::Link);
+                        tree.incomplete = true;
+                    }
+                } else if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    tree.add(id, name, State::Normal);
+                } else {
+                    let folder = &mut tree.folders[id as usize];
+                    folder.direct = folder.direct.saturating_add(size);
+                    folder.files += 1;
+                    total_files += 1;
+                    total_bytes = total_bytes.saturating_add(size);
+                    tree.approximate |= approximate;
+                    remember(&mut heap, TOP_FILES, id, size, name);
+                }
+                true
+            };
+            let result = if let Some(path) = path {
+                reader.read(&path, entry)
             } else {
-                let folder = &mut tree.folders[id as usize];
-                folder.direct = folder.direct.saturating_add(size);
-                folder.files += 1;
-                total_files += 1;
-                total_bytes = total_bytes.saturating_add(size);
-                tree.approximate |= approximate;
-                remember(&mut heap, TOP_FILES, id, size, name);
+                readers[id as usize % readers.len()].consume(entry)?
+            };
+            if result.is_err() {
+                tree.folders[id as usize].state = State::Unreadable;
+                tree.incomplete = true;
             }
-            true
-        });
-        if result.is_err() {
-            tree.folders[id as usize].state = State::Unreadable;
-            tree.incomplete = true;
+            update(&tree, &heap, id, total_files, total_bytes);
         }
-        update(&tree, &heap, &path, total_files, total_bytes);
-    }
+        Some(())
+    })?;
     if !control.active(generation) {
         return None;
     }
@@ -495,7 +580,7 @@ fn sorted_files(heap: BinaryHeap<Reverse<File>>) -> Vec<File> {
 pub fn folder_files(path: &Path, control: &Control, generation: u64) -> Vec<File> {
     let mut heap = BinaryHeap::new();
     let mut entries = 0u32;
-    let _ = DirectoryReader::default().read(path, |name, attr, bytes, _| {
+    let _ = DirectoryReader::default().read(&long_path(path), |name, attr, bytes, _| {
         entries = entries.wrapping_add(1);
         if attr & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
             remember(&mut heap, FILES_IN_FOLDER, 0, bytes, name);
@@ -506,6 +591,93 @@ pub fn folder_files(path: &Path, control: &Control, generation: u64) -> Vec<File
         .into_iter()
         .map(|item| item.0)
         .collect()
+}
+
+struct BatchEntry {
+    name_end: usize,
+    attributes: u32,
+    size: u64,
+    approximate: bool,
+}
+
+#[derive(Default)]
+struct Batch {
+    // Pack the names together to avoid a heap allocation per file.
+    names: Vec<u16>,
+    entries: Vec<BatchEntry>,
+    // Only the last batch of a directory carries its read result.
+    result: Option<io::Result<()>>,
+}
+
+struct ReadAhead {
+    jobs: mpsc::Sender<Vec<u16>>,
+    results: mpsc::Receiver<Batch>,
+}
+
+impl ReadAhead {
+    fn start<'s>(
+        scope: &'s thread::Scope<'s, '_>,
+        control: &'s Control,
+        generation: u64,
+    ) -> Option<Self> {
+        let (jobs, paths) = mpsc::channel::<Vec<u16>>();
+        let (sender, results) = mpsc::sync_channel(READ_AHEAD);
+        thread::Builder::new()
+            .name("directory-reader".into())
+            .spawn_scoped(scope, move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let mut reader = DirectoryReader::default();
+                for path in paths {
+                    if !control.active(generation) {
+                        break;
+                    }
+                    let mut batch = Batch::default();
+                    let result = reader.read(&path, |name, attributes, size, approximate| {
+                        batch.names.extend_from_slice(name);
+                        batch.entries.push(BatchEntry {
+                            name_end: batch.names.len(),
+                            attributes,
+                            size,
+                            approximate,
+                        });
+                        if batch.entries.len().is_multiple_of(128) && !control.active(generation) {
+                            return false;
+                        }
+                        // Bound memory even when a single directory has millions of files.
+                        batch.entries.len() < BATCH_SIZE
+                            || sender.send(std::mem::take(&mut batch)).is_ok()
+                    });
+                    batch.result = Some(result);
+                    if sender.send(batch).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { jobs, results })
+    }
+
+    fn consume(
+        &self,
+        mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
+    ) -> Option<io::Result<()>> {
+        loop {
+            let batch = self.results.recv().ok()?;
+            let mut start = 0;
+            for item in batch.entries {
+                let name = &batch.names[start..item.name_end];
+                if !entry(name, item.attributes, item.size, item.approximate) {
+                    return None;
+                }
+                start = item.name_end;
+            }
+            if batch.result.is_some() {
+                return batch.result;
+            }
+        }
+    }
 }
 
 struct DirectoryReader {
@@ -523,14 +695,13 @@ impl Default for DirectoryReader {
 impl DirectoryReader {
     fn read(
         &mut self,
-        path: &Path,
+        path: &[u16],
         mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
     ) -> io::Result<()> {
-        let path = long_path(path);
-        let name = wide(&path);
+        debug_assert_eq!(path.last(), Some(&0));
         let handle = unsafe {
             CreateFileW(
-                PCWSTR(name.as_ptr()),
+                PCWSTR(path.as_ptr()),
                 FILE_LIST_DIRECTORY.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
@@ -604,15 +775,19 @@ impl DirectoryReader {
                 }
             }
         }
-        read_fallback(&path, entry)
+        read_fallback(path, entry)
     }
 }
 
 fn read_fallback(
-    path: &Path,
+    path: &[u16],
     mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
 ) -> io::Result<()> {
-    let pattern = wide(path.join("*"));
+    let mut pattern = path[..path.len() - 1].to_vec();
+    if pattern.last() != Some(&SLASH) {
+        pattern.push(SLASH);
+    }
+    pattern.extend([b'*' as u16, 0]);
     let mut data = WIN32_FIND_DATAW::default();
     let handle = unsafe {
         FindFirstFileExW(
@@ -651,24 +826,22 @@ fn read_fallback(
     }
 }
 
-fn long_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::OsStrExt;
-    let units: Vec<_> = path.as_os_str().encode_wide().collect();
-    let slash = b'\\' as u16;
-    if units.starts_with(&[slash, slash, b'?' as u16, slash]) {
-        return path.to_owned();
+const SLASH: u16 = b'\\' as u16;
+
+fn long_path(path: &Path) -> Vec<u16> {
+    let units = wide(path);
+    if units.starts_with(&[SLASH, SLASH, b'?' as u16, SLASH]) {
+        return units;
     }
-    let (prefix, suffix) = if units.starts_with(&[slash, slash]) {
+    let (prefix, suffix) = if units.starts_with(&[SLASH, SLASH]) {
         (r"\\?\UNC\", &units[2..])
     } else {
         (r"\\?\", units.as_slice())
     };
-    PathBuf::from(OsString::from_wide(
-        &prefix
-            .encode_utf16()
-            .chain(suffix.iter().copied())
-            .collect::<Vec<_>>(),
-    ))
+    prefix
+        .encode_utf16()
+        .chain(suffix.iter().copied())
+        .collect()
 }
 
 struct Handle(HANDLE);
@@ -806,6 +979,70 @@ mod tests {
         assert_eq!(tree.children(empty).count(), 0);
         let path = fixture.0.join(r"папка\вложение");
         assert_eq!(tree.path(tree.locate(&path).unwrap()), path);
+    }
+
+    #[test]
+    fn parallel_scan_matches_serial_across_batches_and_nested_folders() {
+        let fixture = Fixture::create();
+        for i in 0..PARALLEL_THRESHOLD + 3 {
+            fixture.write(&format!("папка{i}/вложение/{i}.bin"), 8192);
+        }
+        let large = fixture.0.join("папка0");
+        for i in 0..BATCH_SIZE + 1 {
+            fs::write(large.join(format!("{i}.txt")), []).unwrap();
+        }
+        let run = |readers| {
+            scan_with_readers(fixture.0.clone(), &control(), 1, false, |_, _| {}, readers).unwrap()
+        };
+        let serial = run(|_| 1);
+        let parallel = run(|_| 3);
+        assert!(!parallel.incomplete);
+        assert_eq!(parallel.approximate, serial.approximate);
+        assert_eq!(parallel.folders.len(), serial.folders.len());
+        assert_eq!(
+            parallel.folder(0).files as usize,
+            PARALLEL_THRESHOLD + 3 + BATCH_SIZE + 1
+        );
+        for id in serial.reachable(0) {
+            assert_eq!(parallel.path(id), serial.path(id));
+            let a = parallel.folder(id);
+            let b = serial.folder(id);
+            assert_eq!((a.direct, a.size, a.files), (b.direct, b.size, b.files));
+        }
+        assert!(parallel.files == serial.files);
+    }
+
+    #[test]
+    fn cancels_parallel_scan_during_preview() {
+        let fixture = Fixture::create();
+        for i in 0..PARALLEL_THRESHOLD * 2 {
+            fixture.write(&format!("{i}/file.bin"), 8192);
+        }
+        let control = control();
+        let result = scan_with_readers(
+            fixture.0.clone(),
+            &control,
+            1,
+            true,
+            |_, preview| {
+                if preview.is_some() {
+                    control.generation.store(2, Relaxed);
+                }
+            },
+            |_| 2,
+        );
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn preserves_long_paths_and_unc_prefixes() {
+        assert_eq!(long_path(Path::new(r"C:\")), wide(r"\\?\C:\"));
+        assert_eq!(
+            long_path(Path::new(r"\\server\share")),
+            wide(r"\\?\UNC\server\share")
+        );
+        let verbatim = r"\\?\UNC\server\share\папка";
+        assert_eq!(long_path(Path::new(verbatim)), wide(verbatim));
     }
 
     #[test]
