@@ -66,21 +66,16 @@ cargo clippy --release --all-targets --locked -- -D warnings
 
 ### Подготовка выпуска с обновлением
 
-1. Добавьте номер, дату и изменения выпуска в `CHANGELOG.md`. Обновите версию пакета и манифеста. В описание GitHub Release перенесите изменения из этой записи.
-2. Перед сборкой загрузите закреплённый публичный ключ Ed25519 из репозитория. Закрытый ключ хранится у выпускающего и не нужен для сборки.
+1. Добавьте номер, дату и изменения выпуска в `CHANGELOG.md`. Обновите версию в `Cargo.toml`, запись `scanner-rs` в `Cargo.lock` и версию в `assets/ScannerRS.manifest`.
+2. Запустите скрипт в PowerShell 7 под учётной записью Windows, которой доступен ключ подписи.
 
    ```powershell
-   $env:SCANNER_RS_UPDATE_PUBLIC_KEY = (Get-Content .\assets\ScannerRS-minisign.pub)[1]
-   cargo build --release --locked
+   pwsh -File .\scripts\build-release.ps1
    ```
 
-3. После сборки и подписи Authenticode, если она используется, подпишите окончательный EXE через Minisign. Для тега `v0.1.2` команда выглядит так:
+   Скрипт запускает релизные тесты, встраивает публичный ключ из `assets/ScannerRS-minisign.pub` и подписывает EXE через Minisign. Он использует `minisign.key.dpapi`, `ScannerRS-minisign.pub` и `bin/minisign.exe` из `%LOCALAPPDATA%\ScannerRS\Signing`. Для последующих выпусков используется та же пара ключей.
 
-   ```powershell
-   minisign -Sm .\target\release\ScannerRS.exe -t 'ScannerRS.exe v0.1.2'
-   ```
-
-4. Опубликуйте стабильный GitHub Release с тегом версии и приложите `ScannerRS.exe` и `ScannerRS.exe.minisig`. Первый выпуск с поддержкой обновлений пользователи скачивают вручную. Сборка без публичного ключа поддерживает просмотр встроенной истории и работает без проверки GitHub.
+3. Возьмите проверенные `ScannerRS.exe` и `ScannerRS.exe.minisig` из папки `target/signed/v<версия>-<идентификатор>`, которую выведет скрипт. Приложите оба файла к стабильному GitHub Release с тегом `v<версия>` на коммите сборки и перенесите в описание запись из `CHANGELOG.md`. Если требуется Authenticode, его подпись нужно поставить до подписи Minisign и затем заново проверить пару файлов.
 
 ## Проверка
 
