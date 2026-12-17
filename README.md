@@ -4,11 +4,7 @@
 
 ## Запуск
 
-После сборки исполняемый файл находится в `target/release/ScannerRS.exe`. Его можно запустить без установки Rust и приложения. По умолчанию Scanner RS открывает системный диск. Чтобы сразу просканировать другую папку, передайте её путь первым аргументом.
-
-```powershell
-& .\target\release\ScannerRS.exe 'D:\Projects'
-```
+Скачайте [ScannerRS.exe](https://github.com/ff01demon/ScannerRS/releases/latest/download/ScannerRS.exe) и запустите его двойным щелчком.
 
 ## Управление
 
@@ -41,6 +37,12 @@ Scanner RS запрашивает выделенные байты через Win
 cargo build --release --locked
 cargo test --release --locked
 cargo clippy --release --all-targets --locked -- -D warnings
+```
+
+После сборки файл находится в `target/release/ScannerRS.exe`. Чтобы сразу просканировать нужную папку, можно передать её путь при запуске из PowerShell.
+
+```powershell
+& .\target\release\ScannerRS.exe 'D:\Projects'
 ```
 
 ## Проверка
