@@ -321,17 +321,24 @@ impl Graphics {
     }
 
     pub fn measure(&mut self, s: &str, style: Text) -> f32 {
+        self.text_size(s, style).0
+    }
+
+    pub fn text_size(&mut self, s: &str, style: Text) -> (f32, f32) {
+        let fallback_height = f32::from(style.size) + 3.0;
         let Ok(format) = self.format(style).cloned() else {
-            return s.chars().count() as f32 * 8.0;
+            return (s.chars().count() as f32 * 8.0, fallback_height);
         };
         let units: Vec<_> = s.encode_utf16().collect();
         unsafe {
             let Ok(layout) = self.writer.CreateTextLayout(&units, &format, 8192.0, 100.0) else {
-                return 0.0;
+                return (0.0, fallback_height);
             };
             let mut metric = DWRITE_TEXT_METRICS::default();
-            let _ = layout.GetMetrics(&mut metric);
-            metric.widthIncludingTrailingWhitespace
+            if layout.GetMetrics(&mut metric).is_err() {
+                return (0.0, fallback_height);
+            }
+            (metric.widthIncludingTrailingWhitespace, metric.height)
         }
     }
 

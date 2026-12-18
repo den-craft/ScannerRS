@@ -88,12 +88,32 @@ pub struct Menu {
 }
 
 #[derive(Clone)]
+enum RowTarget {
+    Folder(u32),
+    File(PathBuf),
+    Change(PathBuf),
+}
+
+#[derive(Clone)]
 pub struct Row {
     pub name: String,
-    pub path: PathBuf,
+    target: RowTarget,
     pub size: u64,
-    pub folder: bool,
     pub delta: Option<i128>,
+}
+
+impl Row {
+    pub fn is_folder(&self) -> bool {
+        !matches!(self.target, RowTarget::File(_))
+    }
+
+    pub fn action(&self, tree: &Tree) -> Action {
+        match &self.target {
+            RowTarget::Folder(id) => Action::Enter(tree.path(*id)),
+            RowTarget::File(path) => Action::Open(path.clone()),
+            RowTarget::Change(path) => Action::Enter(path.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +142,9 @@ pub struct App {
     pub drives: Vec<Drive>,
     pub drive_scroll: usize,
     pub excluded: HashSet<PathBuf>,
-    pub tree: Option<Tree>,
+    pub tree: Option<Arc<Tree>>,
+    // Only inactive, completed snapshots live here. Move the Arc on navigation.
+    cached: HashMap<PathBuf, Arc<Tree>>,
     preview: Option<Tree>,
     rebuilding_chart: bool,
     pub focus: u32,
@@ -173,8 +195,16 @@ pub struct App {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
     Open,
+    Resume,
     Compare,
     Refresh,
+    Full,
+}
+
+enum ScanSource {
+    Fresh,
+    Update { current: Arc<Tree>, resume: bool },
+    Branch(Arc<Tree>, u32),
 }
 
 enum Job {
@@ -183,6 +213,7 @@ enum Job {
         path: PathBuf,
         drive: Option<Drive>,
         preview: bool,
+        source: ScanSource,
     },
     Details(u64, u64, PathBuf),
     Drives,
@@ -197,7 +228,7 @@ struct ScanProgress {
 enum Event {
     Drives(Vec<Drive>),
     Programs(Vec<programs::Program>),
-    Scanned(u64, Tree, Option<Drive>),
+    Scanned(u64, Arc<Tree>, Option<Drive>),
     Details(u64, u64, Vec<File>),
     Uninstalled(PathBuf),
     Dialog(DialogAction, dialog::Choice),
@@ -242,26 +273,46 @@ fn worker(
                 path,
                 mut drive,
                 preview,
+                source,
             } => {
                 if control.generation.load(Relaxed) != id {
                     continue;
                 }
-                let tree = disk::scan(path, &control, id, preview, |current, preview| {
-                    let mut progress = progress.lock().unwrap();
-                    let should_wake = progress.is_none();
-                    *progress = Some(ScanProgress {
-                        id,
-                        progress: current,
-                        preview,
-                    });
-                    drop(progress);
-                    if should_wake {
-                        wake(hwnd);
-                    }
-                });
-                let Some(tree) = tree else {
-                    continue;
+                let scan = |path| {
+                    disk::scan(path, &control, id, preview, |current, preview| {
+                        let mut progress = progress.lock().unwrap();
+                        let should_wake = progress.is_none();
+                        *progress = Some(ScanProgress {
+                            id,
+                            progress: current,
+                            preview,
+                        });
+                        drop(progress);
+                        if should_wake {
+                            wake(hwnd);
+                        }
+                    })
                 };
+                let tree = match source {
+                    ScanSource::Fresh => scan(path).map(Arc::new),
+                    ScanSource::Update { current, resume } => {
+                        // The journal checkpoint covers the whole tree even when
+                        // the comparison and the visible chart target a subfolder.
+                        disk::update(&current, &control, id, resume)
+                            .or_else(|| scan(current.root.clone()).map(Arc::new))
+                    }
+                    ScanSource::Branch(mut current, target) => {
+                        let Some(branch) = scan(path) else { continue };
+                        if branch.folder(0).state == State::Unreadable {
+                            Some(Arc::new(branch))
+                        } else {
+                            Arc::make_mut(&mut current)
+                                .replace_branch(target, branch, &control, id)
+                                .then_some(current)
+                        }
+                    }
+                };
+                let Some(tree) = tree else { continue };
                 if let Some(drive) = &mut drive {
                     disk::refresh_drive(drive);
                 }
@@ -425,6 +476,7 @@ impl App {
             drive_scroll: 0,
             excluded: HashSet::new(),
             tree: None,
+            cached: HashMap::new(),
             focus: 0,
             local_files: Vec::new(),
             preview: None,
@@ -687,23 +739,18 @@ impl App {
                         *current = drive;
                     }
                     let old_focus = self.path();
-                    let replacement = self
-                        .tree
-                        .as_ref()
-                        .and_then(|current| current.locate(&tree.root))
-                        .filter(|id| *id != 0 && tree.folder(0).state != State::Unreadable);
-                    if let Some(target) = replacement {
-                        self.tree.as_mut().unwrap().replace_branch(target, tree);
-                    } else if tree.folder(0).state == State::Unreadable && self.tree.is_some() {
+                    if tree.folder(0).state == State::Unreadable && self.tree.is_some() {
                         self.status_override = self
                             .t("Не удалось прочитать папку", "Unable to read folder")
                             .into();
                     } else {
+                        // A later drive scan can subsume standalone folder scans.
+                        self.cached.retain(|root, _| tree.locate(root).is_none());
                         self.tree = Some(tree);
                     }
                     self.focus = old_focus
                         .as_ref()
-                        .and_then(|p| self.tree.as_ref()?.locate(p))
+                        .and_then(|p| p.ancestors().find_map(|p| self.tree.as_ref()?.locate(p)))
                         .unwrap_or(0);
                     self.collect_changes();
                     self.local_files.clear();
@@ -717,7 +764,7 @@ impl App {
                 {
                     self.local_files = files;
                     self.rebuild();
-                    if self.panel == Some(Panel::Folders) {
+                    if matches!(self.panel, Some(Panel::Folders | Panel::Search)) {
                         self.refresh_rows();
                     }
                 }
@@ -746,15 +793,7 @@ impl App {
         let Some(tree) = &self.tree else {
             return;
         };
-        if let Some(path) = self.comparison_root.take()
-            && let Some(id) = tree.locate(&path)
-        {
-            for child in tree.children(id) {
-                self.previous.entry(tree.path(child)).or_default();
-            }
-        }
-        for (path, old) in self.previous.drain() {
-            let now = tree.locate(&path).map_or(0, |id| tree.folder(id).size);
+        let mut record = |path: PathBuf, old: u64, now: u64| {
             let delta = i128::from(now) - i128::from(old);
             if delta != 0 {
                 let name = path
@@ -764,12 +803,24 @@ impl App {
                     .into_owned();
                 self.changes.push(Row {
                     name,
-                    path,
+                    target: RowTarget::Change(path),
                     size: now,
-                    folder: true,
                     delta: Some(delta),
                 });
             }
+        };
+        // Consume the old sizes in one pass. Remaining paths have disappeared.
+        if let Some(path) = self.comparison_root.take()
+            && let Some(id) = tree.locate(&path)
+        {
+            for child in std::iter::once(id).chain(tree.children(id)) {
+                let path = tree.path(child);
+                let old = self.previous.remove(&path).unwrap_or_default();
+                record(path, old, tree.folder(child).size);
+            }
+        }
+        for (path, old) in self.previous.drain() {
+            record(path, old, 0);
         }
         self.changes.sort_unstable_by_key(|row| {
             std::cmp::Reverse(row.delta.unwrap_or_default().unsigned_abs())
@@ -849,7 +900,7 @@ impl App {
                 self.cancel();
                 self.status_override.clear();
                 self.menu = None;
-                self.tree = None;
+                self.park_tree();
                 self.focus = 0;
                 self.local_files.clear();
                 self.panel = None;
@@ -858,6 +909,15 @@ impl App {
                 self.refresh_rows();
             }
         }
+    }
+
+    fn park_tree(&mut self) {
+        if let Some(tree) = self.tree.take()
+            && tree.folder(0).state == State::Normal
+        {
+            self.cached.insert(tree.root.clone(), tree);
+        }
+        self.changes.clear();
     }
 
     fn navigate(&mut self, path: PathBuf) {
@@ -874,12 +934,21 @@ impl App {
             if self.pending.is_none() {
                 self.request_details();
             }
+            self.rebuild();
+        } else if let Some((root, id)) = path.ancestors().find_map(|root| {
+            let tree = self.cached.get(root)?;
+            let id = tree.locate(&path)?;
+            (tree.folder(id).state != State::Link).then_some((root, id))
+        }) {
+            self.park_tree();
+            self.tree = self.cached.remove(root);
+            self.focus = id;
+            self.begin_scan(path, ScanMode::Resume);
         } else {
-            self.tree = None;
+            self.park_tree();
             self.focus = 0;
             self.begin_scan(path, ScanMode::Open);
         }
-        self.rebuild();
         self.refresh_rows();
     }
 
@@ -889,10 +958,10 @@ impl App {
         self.status_override.clear();
         self.progress = Progress::default();
         self.preview = None;
-        self.rebuilding_chart = mode == ScanMode::Refresh || self.tree.is_none();
         let compare = mode != ScanMode::Open;
         self.previous.clear();
         self.comparison_root = None;
+        let mut source = ScanSource::Fresh;
         if !compare {
             self.changes.clear();
         }
@@ -901,10 +970,21 @@ impl App {
             && let Some(id) = tree.locate(&path)
         {
             self.comparison_root = Some(path.clone());
+            if mode == ScanMode::Resume || (mode != ScanMode::Full && tree.indexed()) {
+                source = ScanSource::Update {
+                    current: Arc::clone(tree),
+                    resume: mode == ScanMode::Resume,
+                };
+            } else if id != 0 {
+                source = ScanSource::Branch(Arc::clone(tree), id);
+            }
             for id in std::iter::once(id).chain(tree.children(id)) {
                 self.previous.insert(tree.path(id), tree.folder(id).size);
             }
         }
+        self.rebuilding_chart = self.tree.is_none()
+            || mode == ScanMode::Full
+            || (mode == ScanMode::Refresh && !matches!(source, ScanSource::Update { .. }));
         self.pending = Some(path.clone());
         let drive = self
             .drives
@@ -916,6 +996,7 @@ impl App {
             path,
             drive,
             preview: self.rebuilding_chart,
+            source,
         });
         self.rebuild();
         self.invalidate();
@@ -957,7 +1038,7 @@ impl App {
         if self.rebuilding_chart {
             self.preview.as_ref()
         } else {
-            self.tree.as_ref()
+            self.tree.as_deref()
         }
     }
 
@@ -1037,19 +1118,17 @@ impl App {
                 if search && !name.to_lowercase().contains(&needle) {
                     continue;
                 }
+                // Resolve paths only for visible rows, even for broad searches.
                 rows.push(Row {
-                    path: tree.path(id),
+                    target: RowTarget::Folder(id),
                     name,
                     size: tree.folder(id).size,
-                    folder: true,
                     delta: None,
                 });
-                if rows.len() == 2048 {
-                    break;
-                }
             }
         }
         let focused_path = tree.path(self.focus);
+        let mut listed = HashSet::new();
         if panel != Panel::Folders {
             for file in &tree.files {
                 let name = file.name.to_string_lossy();
@@ -1058,11 +1137,13 @@ impl App {
                 }
                 let path = tree.file_path(file);
                 if path.starts_with(&focused_path) {
+                    if search && file.parent == self.focus {
+                        listed.insert(&file.name);
+                    }
                     rows.push(Row {
                         name: name.into_owned(),
-                        path,
+                        target: RowTarget::File(path),
                         size: file.size,
-                        folder: false,
                         delta: None,
                     });
                 }
@@ -1074,21 +1155,18 @@ impl App {
                 if search && !name.to_lowercase().contains(&needle) {
                     continue;
                 }
-                let path = focused_path.join(&file.name);
-                if search && rows.iter().any(|row| row.path == path) {
+                if search && listed.contains(&file.name) {
                     continue;
                 }
                 rows.push(Row {
                     name: name.into_owned(),
-                    path,
+                    target: RowTarget::File(focused_path.join(&file.name)),
                     size: file.size,
-                    folder: false,
                     delta: None,
                 });
             }
         }
         rows.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
-        rows.truncate(2048);
         self.rows = rows;
     }
 
@@ -1740,6 +1818,13 @@ impl App {
     fn key(&mut self, key: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if ctrl && key == VK_F5.0 {
+            if let Some(path) = self.path().or_else(|| self.pending.clone()) {
+                self.camera = Camera::default();
+                self.begin_scan(path, ScanMode::Full);
+            }
+            return true;
+        }
         if key == VK_F1.0 {
             self.act(Action::About);
             return true;
@@ -1793,12 +1878,10 @@ impl App {
         }
         if self.search && key == VK_RETURN.0 {
             self.refresh_rows();
-            if let Some(row) = self.rows.first() {
-                let action = if row.folder {
-                    Action::Enter(row.path.clone())
-                } else {
-                    Action::Open(row.path.clone())
-                };
+            if let Some(row) = self.rows.first()
+                && let Some(tree) = &self.tree
+            {
+                let action = row.action(tree);
                 self.search = false;
                 self.act(action);
             }
@@ -2250,6 +2333,217 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn scanned(path: &Path) -> App {
+        let mut app = App::new(HWND(-2isize as *mut _), None);
+        let tree = disk::scan(path.to_owned(), &app.control, 0, false, |_, _| {}).unwrap();
+        app.tree = Some(Arc::new(tree));
+        app
+    }
+
+    fn wait_for_scan(app: &mut App) {
+        let start = std::time::Instant::now();
+        while app.pending.is_some() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.ready();
+        }
+    }
+
+    #[test]
+    fn refresh_after_subtree_scan_keeps_the_whole_drive_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let branch = tmp.path().join("branch");
+        fs::create_dir(&branch).unwrap();
+        let mut app = scanned(tmp.path());
+        let indexed = app.tree.as_ref().unwrap().indexed();
+        fs::create_dir_all(branch.join("new/child")).unwrap();
+        app.begin_scan(branch, ScanMode::Full);
+        wait_for_scan(&mut app);
+        let before = app.tree.as_deref().unwrap();
+        assert_eq!(before.indexed(), indexed);
+        fs::write(tmp.path().join("new.bin"), [1; 8192]).unwrap();
+        app.act(Action::Refresh);
+        wait_for_scan(&mut app);
+        let tree = app.tree.as_deref().unwrap();
+        assert_eq!(tree.folder(0).files, 1);
+        assert_eq!(tree.files[0].name, "new.bin");
+        assert_eq!(app.changes.len(), 1);
+        fs::remove_file(tmp.path().join("new.bin")).unwrap();
+        app.begin_scan(tmp.path().to_owned(), ScanMode::Full);
+        wait_for_scan(&mut app);
+        assert_eq!(app.tree.as_ref().unwrap().folder(0).files, 0);
+    }
+
+    #[test]
+    fn switching_roots_and_summary_restores_each_snapshot_before_the_worker_finishes() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let branch = a.path().join("nested");
+        fs::create_dir(&branch).unwrap();
+        let mut app = scanned(a.path());
+        let first = Arc::clone(app.tree.as_ref().unwrap());
+        app.act(Action::Enter(branch.clone()));
+        assert!(app.pending.is_none());
+        app.open_root(b.path().to_owned());
+        wait_for_scan(&mut app);
+        let second = Arc::clone(app.tree.as_ref().unwrap());
+        app.act(Action::Summary);
+        assert!(app.tree.is_none());
+        assert_eq!(app.cached.len(), 2);
+        app.act(Action::Back);
+        assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &second));
+        app.act(Action::Back);
+        assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &first));
+        assert_eq!(app.path(), Some(branch.clone()));
+        assert!(!app.is_rebuilding_chart());
+        wait_for_scan(&mut app);
+        assert_eq!(app.path(), Some(branch));
+        app.act(Action::Forward);
+        assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &second));
+        app.act(Action::Cancel);
+        assert_eq!(app.cached.len(), 1);
+        app.ready();
+        assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &second));
+    }
+
+    #[test]
+    #[ignore = "requires NTFS with a readable USN journal in TEMP"]
+    fn live_ntfs_navigation_replays_changes_in_inactive_and_sibling_folders() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let branch = a.path().join("nested");
+        fs::create_dir_all(branch.join("old/sub")).unwrap();
+        fs::write(branch.join("old/sub/file"), [1; 8192]).unwrap();
+        let mut app = scanned(a.path());
+        assert!(app.tree.as_ref().unwrap().indexed());
+        app.act(Action::Enter(branch.clone()));
+        app.open_root(b.path().to_owned());
+        wait_for_scan(&mut app);
+        fs::write(branch.join("new"), [2; 8192]).unwrap();
+        app.act(Action::Back);
+        assert_eq!(app.tree.as_ref().unwrap().folder(0).files, 1);
+        wait_for_scan(&mut app);
+        assert_eq!(app.path(), Some(branch.clone()));
+        assert_eq!(app.tree.as_ref().unwrap().folder(0).files, 2);
+        fs::write(a.path().join("outside"), [3; 4096]).unwrap();
+        fs::write(branch.join("inside"), [4; 8192]).unwrap();
+        app.act(Action::Refresh);
+        assert!(!app.is_rebuilding_chart());
+        wait_for_scan(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(tree.indexed());
+        assert_eq!(tree.folder(0).files, 4);
+        assert_eq!(tree.folder(app.focus).files, 3);
+        assert_eq!(app.changes.len(), 1);
+        fs::write(a.path().join("outside2"), [5; 8192]).unwrap();
+        fs::remove_dir_all(branch.join("old")).unwrap();
+        app.begin_scan(branch.clone(), ScanMode::Full);
+        wait_for_scan(&mut app);
+        assert!(app.tree.as_ref().unwrap().indexed());
+        assert_eq!(app.tree.as_ref().unwrap().folder(0).files, 3);
+        app.act(Action::Up);
+        app.act(Action::Refresh);
+        wait_for_scan(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(tree.indexed());
+        assert_eq!(tree.folder(0).files, 4);
+        assert_eq!(tree.folder(tree.locate(&branch).unwrap()).files, 2);
+        app.act(Action::Enter(branch.clone()));
+        app.act(Action::Summary);
+        fs::remove_dir_all(&branch).unwrap();
+        app.act(Action::Back);
+        assert_eq!(app.path().as_ref(), Some(&branch));
+        wait_for_scan(&mut app);
+        assert_eq!(app.path().as_deref(), Some(a.path()));
+        assert_eq!(app.tree.as_ref().unwrap().folder(0).files, 2);
+        assert!(app.tree.as_ref().unwrap().locate(&branch).is_none());
+    }
+
+    #[test]
+    fn panels_sort_all_folders_and_resolve_last_page_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for i in 0..2049 {
+            fs::create_dir(root.join(format!("dir{i:04}"))).unwrap();
+        }
+        let mut app = scanned(root);
+        app.query = "DIR".encode_utf16().collect();
+        for panel in [Panel::Folders, Panel::Search] {
+            let tree = Arc::make_mut(app.tree.as_mut().unwrap());
+            let last = if panel == Panel::Folders {
+                tree.children(0).last()
+            } else {
+                tree.reachable(0).last()
+            }
+            .unwrap();
+            tree.folders[last as usize].size = 1_048_576;
+            let largest = tree.path(last);
+            app.panel = Some(panel);
+            app.refresh_rows();
+            assert_eq!(app.rows.len(), 2049);
+            let tree = app.tree.as_deref().unwrap();
+            assert!(matches!(app.rows[0].action(tree), Action::Enter(p) if p == largest));
+            let end = &app.rows[2048];
+            assert!(matches!(end.action(tree), Action::Enter(p) if p == root.join(&end.name)));
+            Arc::make_mut(app.tree.as_mut().unwrap()).folders[last as usize].size = 0;
+        }
+    }
+
+    #[test]
+    fn worker_merges_a_branch_and_compares_added_removed_and_changed_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let branch = tmp.path().join("branch");
+        let removed = branch.join("removed");
+        let changed = branch.join("changed");
+        let added = branch.join("added");
+        fs::create_dir_all(&removed).unwrap();
+        fs::create_dir(&changed).unwrap();
+        fs::write(removed.join("one"), [1; 8192]).unwrap();
+        fs::write(changed.join("two"), [1; 4096]).unwrap();
+        let mut app = scanned(tmp.path());
+        let old = app.tree.as_ref().unwrap().clone();
+        app.focus = old.locate(&changed).unwrap();
+        fs::remove_dir_all(&removed).unwrap();
+        fs::create_dir(&added).unwrap();
+        fs::write(added.join("three"), [1; 16384]).unwrap();
+        fs::write(changed.join("two"), [1; 32768]).unwrap();
+        app.begin_scan(branch.clone(), ScanMode::Compare);
+        wait_for_scan(&mut app);
+        assert_eq!(app.path().unwrap(), changed);
+        let tree = app.tree.as_deref().unwrap();
+        assert_eq!(tree.root, tmp.path());
+        assert_eq!(app.changes.len(), 4);
+        for path in [branch, added, removed, changed] {
+            let size = |t: &Tree| t.locate(&path).map_or(0, |id| t.folder(id).size);
+            let row = app
+                .changes
+                .iter()
+                .find(|r| matches!(r.action(tree), Action::Enter(p) if p == path))
+                .unwrap();
+            assert_eq!(row.size, size(tree));
+            assert_eq!(
+                row.delta,
+                Some(i128::from(size(tree)) - i128::from(size(&old)))
+            );
+        }
+        assert!(app.previous.is_empty());
+    }
+
+    #[test]
+    fn missing_comparison_root_reports_removals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = scanned(tmp.path());
+        let path = tmp.path().join("removed");
+        app.comparison_root = Some(path.clone());
+        app.previous.insert(path.clone(), 42);
+        app.previous.insert(path.join("child"), 31);
+        app.collect_changes();
+        assert_eq!(app.changes.len(), 2);
+        assert_eq!(app.changes[0].delta, Some(-42));
+        assert_eq!(app.changes[1].delta, Some(-31));
+    }
 
     #[test]
     fn zoom_buttons_allow_reducing_below_actual_size() {

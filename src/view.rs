@@ -834,9 +834,9 @@ fn labels(app: &App, g: &mut Graphics, cx: f32, cy: f32, radius: f32) -> Vec<Lab
         } else {
             (radius * 0.045).clamp(11.0, 16.0) as u16
         };
-        let line = f32::from(font) + 3.0;
         let style = Text::strong(font).center();
-        let caption_width = g.measure(&caption, style);
+        let (caption_width, caption_height) = g.text_size(&caption, style);
+        let line = (f32::from(font) + 3.0).max(caption_height.ceil() + 1.0);
         let width = (caption_width + 9.0).max(MIN_LABEL_WIDTH);
         let angle = (sector.a + sector.b) * 0.5;
         let centers = [0.50, 0.56, 0.62, 0.68, 0.44, 0.38].map(|position| {
@@ -1221,6 +1221,9 @@ fn draw_panel(app: &mut App, g: &mut Graphics, t: Theme, panel: Panel) {
             t.muted,
         );
     }
+    let Some(tree) = app.tree.as_deref() else {
+        return;
+    };
     for (i, row) in app.rows[start..end].iter().enumerate() {
         let y = r.y + 39.0 + i as f32 * 31.0;
         let rect = Rect::new(r.x + 6.0, y, r.w - 12.0, 29.0);
@@ -1228,7 +1231,7 @@ fn draw_panel(app: &mut App, g: &mut Graphics, t: Theme, panel: Panel) {
             g.round(rect, 5.0, t.raised);
         }
         g.icon(
-            if row.folder { "folder" } else { "list" },
+            if row.is_folder() { "folder" } else { "list" },
             rect.x + 14.0,
             y + 14.0,
             t.muted,
@@ -1263,11 +1266,7 @@ fn draw_panel(app: &mut App, g: &mut Graphics, t: Theme, panel: Panel) {
         app.hits.push(Hit {
             rect,
             tooltip: None,
-            action: if row.folder {
-                Action::Enter(row.path.clone())
-            } else {
-                Action::Open(row.path.clone())
-            },
+            action: row.action(tree),
         });
     }
     let y = r.bottom() - 33.0;

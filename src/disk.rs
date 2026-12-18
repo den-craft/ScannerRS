@@ -1,11 +1,13 @@
+mod journal;
 mod storage;
+pub use journal::update;
 
 use crate::wide;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -110,9 +112,37 @@ pub struct Folder {
     start: u32,
     len: u16,
     pub state: State,
+    // NTFS reference (including the sequence number) and direct file IDs
+    // in the journal index. The index is not needed for chart previews.
+    reference: u64,
+    first_file: u32,
+    direct_files: u32,
+    approximate: bool,
+    has_omitted: bool,
+    max_omitted: u64,
     pub direct: u64,
     pub size: u64,
     pub files: u64,
+}
+
+impl Folder {
+    fn omit(&mut self, size: u64) {
+        self.has_omitted = true;
+        self.max_omitted = self.max_omitted.max(size);
+    }
+
+    fn copy_stats(&mut self, source: &Self) {
+        self.state = source.state;
+        self.reference = source.reference;
+        self.first_file = source.first_file;
+        self.direct_files = source.direct_files;
+        self.approximate = source.approximate;
+        self.has_omitted = source.has_omitted;
+        self.max_omitted = source.max_omitted;
+        self.direct = source.direct;
+        self.size = source.size;
+        self.files = source.files;
+    }
 }
 
 #[derive(Clone, Eq)]
@@ -138,6 +168,21 @@ impl Ord for File {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EntryInfo {
+    attr: u32,
+    size: u64,
+    approximate: bool,
+    reference: u64,
+}
+
+impl EntryInfo {
+    fn is_file(self) -> bool {
+        self.attr & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+    }
+}
+
+#[derive(Clone)]
 pub struct Tree {
     pub root: PathBuf,
     pub folders: Vec<Folder>,
@@ -146,9 +191,65 @@ pub struct Tree {
     pub incomplete: bool,
     names: Vec<u16>,
     detached: usize,
+    identity: Option<(u32, u64)>,
+    journal: Option<Box<journal::Index>>,
 }
 
 impl Tree {
+    fn empty(root: PathBuf) -> Self {
+        let mut tree = Self {
+            root,
+            folders: Vec::new(),
+            files: Vec::new(),
+            approximate: false,
+            incomplete: false,
+            names: Vec::new(),
+            detached: 0,
+            identity: None,
+            journal: None,
+        };
+        tree.add(NONE, &[], State::Normal);
+        tree
+    }
+
+    fn record(
+        &mut self,
+        heap: &mut BinaryHeap<Reverse<File>>,
+        id: u32,
+        name: &[u16],
+        info: EntryInfo,
+    ) {
+        if info.reference == 0
+            || self
+                .journal
+                .as_ref()
+                .is_some_and(|j| j.files.len() >= u32::MAX as usize)
+        {
+            // A provider without stable IDs can still be scanned normally.
+            self.journal = None;
+        }
+        if info.attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            let link = info.attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            let child = self.add(id, name, if link { State::Link } else { State::Normal });
+            self.folders[child as usize].reference = info.reference;
+            self.incomplete |= link;
+        } else if info.is_file() {
+            let folder = &mut self.folders[id as usize];
+            if let Some(index) = self.journal.as_mut() {
+                if folder.files == 0 {
+                    folder.first_file = index.files.len() as u32;
+                }
+                index.files.push(info.reference);
+                folder.direct_files += 1;
+            }
+            folder.direct = folder.direct.saturating_add(info.size);
+            folder.files += 1;
+            folder.approximate |= info.approximate;
+            self.approximate |= info.approximate;
+            self.rank_file(heap, id, info.size, name);
+        }
+    }
+
     fn add(&mut self, parent: u32, name: &[u16], state: State) -> u32 {
         let id = self.folders.len() as u32;
         let next = if parent == NONE {
@@ -166,6 +267,12 @@ impl Tree {
             start,
             len: name.len() as u16,
             state,
+            reference: 0,
+            first_file: 0,
+            direct_files: 0,
+            approximate: false,
+            has_omitted: false,
+            max_omitted: 0,
             direct: 0,
             size: 0,
             files: 0,
@@ -175,6 +282,10 @@ impl Tree {
 
     pub fn folder(&self, id: u32) -> &Folder {
         &self.folders[id as usize]
+    }
+
+    pub fn indexed(&self) -> bool {
+        self.journal.is_some()
     }
 
     fn name_units(&self, id: u32) -> &[u16] {
@@ -247,25 +358,33 @@ impl Tree {
         Some(position)
     }
 
-    pub fn replace_branch(&mut self, id: u32, branch: Tree) {
+    pub fn replace_branch(
+        &mut self,
+        id: u32,
+        branch: Tree,
+        control: &Control,
+        generation: u64,
+    ) -> bool {
+        if !control.active(generation) {
+            return false;
+        }
         let old_size = self.folder(id).size;
+        let first_new = self.folders.len();
         let old_files = self.folder(id).files;
         let mut discarded = vec![false; self.folders.len()];
         let mut todo: Vec<_> = self.children(id).collect();
         while let Some(child) = todo.pop() {
             discarded[child as usize] = true;
+            self.folders[child as usize].direct_files = 0;
+            self.detached += 1;
             todo.extend(self.children(child));
         }
         self.files
             .retain(|file| file.parent != id && !discarded[file.parent as usize]);
         {
             let target = &mut self.folders[id as usize];
-            let fresh = branch.folder(0);
             target.child = NONE;
-            target.state = fresh.state;
-            target.direct = fresh.direct;
-            target.size = fresh.size;
-            target.files = fresh.files;
+            target.copy_stats(branch.folder(0));
         }
         let mut remap = vec![id; branch.folders.len()];
         for (index, folder) in branch.folders.iter().enumerate().skip(1) {
@@ -275,10 +394,14 @@ impl Tree {
                 folder.state,
             );
             remap[index] = new;
-            let dest = &mut self.folders[new as usize];
-            dest.direct = folder.direct;
-            dest.size = folder.size;
-            dest.files = folder.files;
+            self.folders[new as usize].copy_stats(folder);
+        }
+        if let Some(index) = self.journal.as_mut()
+            && index
+                .merge_branch(&mut self.folders, id, first_new, &branch)
+                .is_none()
+        {
+            self.journal = None;
         }
         let mut parent = self.folder(id).parent;
         while parent != NONE {
@@ -298,13 +421,98 @@ impl Tree {
             file
         }));
         self.files.sort_unstable_by(|a, b| b.cmp(a));
-        self.files.truncate(TOP_FILES);
-        self.approximate |= branch.approximate;
-        self.incomplete |= branch.incomplete;
+        for file in self.files.drain(TOP_FILES.min(self.files.len())..) {
+            self.folders[file.parent as usize].omit(file.size);
+        }
         // Reclaim detached folders when they become a significant share of the arena.
-        self.detached += discarded.iter().filter(|dead| **dead).count();
         if self.detached > self.folders.len() / 4 {
             self.compact();
+        }
+        self.refresh_file_list(control, generation)
+    }
+
+    // Track the largest excluded file per directory. If the cutoff falls after a
+    // rescan, only those directories that can fill a slot need to be reopened.
+    fn refresh_file_list(&mut self, control: &Control, generation: u64) -> bool {
+        let cutoff = (self.files.len() == TOP_FILES).then(|| self.files[TOP_FILES - 1].size);
+        let mut candidates = Vec::new();
+        let mut incomplete = false;
+        let mut approximate = false;
+        for (index, id) in self.reachable(0).enumerate() {
+            if index.is_multiple_of(4096) && !control.active(generation) {
+                return false;
+            }
+            let folder = self.folder(id);
+            incomplete |= folder.state != State::Normal;
+            approximate |= folder.approximate;
+            if folder.has_omitted && cutoff.is_none_or(|size| folder.max_omitted > size) {
+                candidates.push((folder.max_omitted, id));
+            }
+        }
+        self.incomplete = incomplete;
+        self.approximate = approximate;
+        if candidates.is_empty() {
+            return control.active(generation);
+        }
+        // Rebuild these bounds from rejected entries and evictions. Clear them
+        // together because reading one folder can evict a file from another.
+        for &(_, id) in &candidates {
+            let folder = &mut self.folders[id as usize];
+            folder.has_omitted = false;
+            folder.max_omitted = 0;
+        }
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let mut known = HashMap::<u32, HashSet<Vec<u16>>>::new();
+        for file in &self.files {
+            known
+                .entry(file.parent)
+                .or_default()
+                .insert(file.name.encode_wide().collect());
+        }
+        let mut heap =
+            BinaryHeap::from_iter(std::mem::take(&mut self.files).into_iter().map(Reverse));
+        let mut reader = DirectoryReader::default();
+        for (maximum, id) in candidates {
+            if heap.len() == TOP_FILES && maximum <= heap.peek().unwrap().0.size {
+                self.folders[id as usize].omit(maximum);
+                continue;
+            }
+            if !control.active(generation) {
+                return false;
+            }
+            let path = self.path(id);
+            let existing = known.get(&id);
+            let mut entries = 0usize;
+            let result = reader.read(&long_path(&path), |name, info| {
+                entries += 1;
+                if entries.is_multiple_of(128) && !control.active(generation) {
+                    return false;
+                }
+                if info.is_file() && !existing.is_some_and(|names| names.contains(name)) {
+                    self.folders[id as usize].approximate |= info.approximate;
+                    self.approximate |= info.approximate;
+                    self.rank_file(&mut heap, id, info.size, name);
+                }
+                true
+            });
+            if result.is_err() {
+                self.folders[id as usize].omit(maximum);
+                self.incomplete = true;
+            }
+        }
+        self.files = sorted_files(heap);
+        control.active(generation)
+    }
+
+    fn rank_file(
+        &mut self,
+        heap: &mut BinaryHeap<Reverse<File>>,
+        id: u32,
+        size: u64,
+        name: &[u16],
+    ) {
+        if let Some((parent, bytes)) = remember(heap, TOP_FILES, id, size, name) {
+            self.folders[parent as usize].omit(bytes);
         }
     }
 
@@ -339,6 +547,8 @@ impl Tree {
             incomplete: self.incomplete,
             names: Vec::new(),
             detached: 0,
+            identity: self.identity,
+            journal: self.journal.take(),
         };
         let mut remap = vec![NONE; self.folders.len()];
         for id in self.reachable(0) {
@@ -350,10 +560,7 @@ impl Tree {
             };
             let new = fresh.add(parent, self.name_units(id), item.state);
             remap[id as usize] = new;
-            let folder = &mut fresh.folders[new as usize];
-            folder.direct = item.direct;
-            folder.size = item.size;
-            folder.files = item.files;
+            fresh.folders[new as usize].copy_stats(item);
         }
         fresh.files = std::mem::take(&mut self.files);
         for file in &mut fresh.files {
@@ -390,17 +597,17 @@ fn remember(
     parent: u32,
     size: u64,
     name: &[u16],
-) {
-    if heap.len() < limit || heap.peek().is_some_and(|entry| size > entry.0.size) {
-        if heap.len() == limit {
-            heap.pop();
-        }
-        heap.push(Reverse(File {
-            parent,
-            size,
-            name: OsString::from_wide(name),
-        }));
+) -> Option<(u32, u64)> {
+    if heap.len() == limit && size <= heap.peek().unwrap().0.size {
+        return Some((parent, size));
     }
+    let displaced = (heap.len() == limit).then(|| heap.pop().unwrap().0);
+    heap.push(Reverse(File {
+        parent,
+        size,
+        name: OsString::from_wide(name),
+    }));
+    displaced.map(|file| (file.parent, file.size))
 }
 
 pub fn scan(
@@ -431,16 +638,7 @@ fn scan_with_readers(
     if !control.active(generation) {
         return None;
     }
-    let mut tree = Tree {
-        root: path,
-        folders: Vec::new(),
-        files: Vec::new(),
-        approximate: false,
-        incomplete: false,
-        names: Vec::new(),
-        detached: 0,
-    };
-    tree.add(NONE, &[], State::Normal);
+    let mut tree = Tree::empty(path);
     if std::fs::symlink_metadata(&tree.root)
         .is_ok_and(|info| info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
     {
@@ -448,6 +646,9 @@ fn scan_with_readers(
         tree.incomplete = true;
         return Some(tree);
     }
+    // Start *before* walking, so concurrent writes are replayed on the next F5.
+    tree.begin_index();
+    let with_ids = tree.journal.is_some();
     let mut heap = BinaryHeap::new();
     let root = long_path(&tree.root);
     let (mut total_files, mut total_bytes) = (0u64, 0u64);
@@ -467,6 +668,8 @@ fn scan_with_readers(
                 incomplete: tree.incomplete,
                 names: tree.names.clone(),
                 detached: 0,
+                identity: None,
+                journal: None,
             };
             snapshot.total_sizes();
             snapshot
@@ -483,7 +686,7 @@ fn scan_with_readers(
         last = Instant::now();
     };
     thread::scope(|scope| {
-        let mut reader = DirectoryReader::default();
+        let mut reader = DirectoryReader::new(with_ids);
         let mut parts = Vec::new();
         let mut readers = Vec::new();
         let mut tried_parallel = false;
@@ -498,9 +701,10 @@ fn scan_with_readers(
                 queued = index;
                 let count = reader_count(&tree.root);
                 if count > 1 {
-                    readers.extend(
-                        (0..count).filter_map(|_| ReadAhead::start(scope, control, generation)),
-                    );
+                    readers
+                        .extend((0..count).filter_map(|_| {
+                            ReadAhead::start(scope, control, generation, with_ids)
+                        }));
                 }
             }
             // Consume in discovery order so folder IDs and ties in the largest-files
@@ -523,7 +727,7 @@ fn scan_with_readers(
                 .is_empty()
                 .then(|| tree.scan_path(&root, id, &mut parts));
             let mut entries = 0u32;
-            let entry = |name: &[u16], attr, size, approximate| {
+            let entry = |name: &[u16], info: EntryInfo| {
                 entries = entries.wrapping_add(1);
                 if entries.is_multiple_of(128) {
                     if !control.active(generation) {
@@ -531,22 +735,11 @@ fn scan_with_readers(
                     }
                     update(&tree, &heap, id, total_files, total_bytes);
                 }
-                if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                        tree.add(id, name, State::Link);
-                        tree.incomplete = true;
-                    }
-                } else if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                    tree.add(id, name, State::Normal);
-                } else {
-                    let folder = &mut tree.folders[id as usize];
-                    folder.direct = folder.direct.saturating_add(size);
-                    folder.files += 1;
+                if info.is_file() {
                     total_files += 1;
-                    total_bytes = total_bytes.saturating_add(size);
-                    tree.approximate |= approximate;
-                    remember(&mut heap, TOP_FILES, id, size, name);
+                    total_bytes = total_bytes.saturating_add(info.size);
                 }
+                tree.record(&mut heap, id, name, info);
                 true
             };
             let result = if let Some(path) = path {
@@ -580,24 +773,19 @@ fn sorted_files(heap: BinaryHeap<Reverse<File>>) -> Vec<File> {
 pub fn folder_files(path: &Path, control: &Control, generation: u64) -> Vec<File> {
     let mut heap = BinaryHeap::new();
     let mut entries = 0u32;
-    let _ = DirectoryReader::default().read(&long_path(path), |name, attr, bytes, _| {
+    let _ = DirectoryReader::default().read(&long_path(path), |name, info| {
         entries = entries.wrapping_add(1);
-        if attr & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
-            remember(&mut heap, FILES_IN_FOLDER, 0, bytes, name);
+        if info.is_file() {
+            remember(&mut heap, FILES_IN_FOLDER, 0, info.size, name);
         }
         !entries.is_multiple_of(128) || control.active(generation)
     });
-    heap.into_sorted_vec()
-        .into_iter()
-        .map(|item| item.0)
-        .collect()
+    sorted_files(heap)
 }
 
 struct BatchEntry {
     name_end: usize,
-    attributes: u32,
-    size: u64,
-    approximate: bool,
+    info: EntryInfo,
 }
 
 #[derive(Default)]
@@ -619,6 +807,7 @@ impl ReadAhead {
         scope: &'s thread::Scope<'s, '_>,
         control: &'s Control,
         generation: u64,
+        with_ids: bool,
     ) -> Option<Self> {
         let (jobs, paths) = mpsc::channel::<Vec<u16>>();
         let (sender, results) = mpsc::sync_channel(READ_AHEAD);
@@ -628,19 +817,17 @@ impl ReadAhead {
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                let mut reader = DirectoryReader::default();
+                let mut reader = DirectoryReader::new(with_ids);
                 for path in paths {
                     if !control.active(generation) {
                         break;
                     }
                     let mut batch = Batch::default();
-                    let result = reader.read(&path, |name, attributes, size, approximate| {
+                    let result = reader.read(&path, |name, info| {
                         batch.names.extend_from_slice(name);
                         batch.entries.push(BatchEntry {
                             name_end: batch.names.len(),
-                            attributes,
-                            size,
-                            approximate,
+                            info,
                         });
                         if batch.entries.len().is_multiple_of(128) && !control.active(generation) {
                             return false;
@@ -659,16 +846,13 @@ impl ReadAhead {
         Some(Self { jobs, results })
     }
 
-    fn consume(
-        &self,
-        mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
-    ) -> Option<io::Result<()>> {
+    fn consume(&self, mut entry: impl FnMut(&[u16], EntryInfo) -> bool) -> Option<io::Result<()>> {
         loop {
             let batch = self.results.recv().ok()?;
             let mut start = 0;
             for item in batch.entries {
                 let name = &batch.names[start..item.name_end];
-                if !entry(name, item.attributes, item.size, item.approximate) {
+                if !entry(name, item.info) {
                     return None;
                 }
                 start = item.name_end;
@@ -682,21 +866,27 @@ impl ReadAhead {
 
 struct DirectoryReader {
     buffer: Box<[u64; 4096]>,
+    with_ids: bool,
 }
 
 impl Default for DirectoryReader {
     fn default() -> Self {
-        Self {
-            buffer: Box::new([0; 4096]),
-        }
+        Self::new(false)
     }
 }
 
 impl DirectoryReader {
+    fn new(with_ids: bool) -> Self {
+        Self {
+            buffer: Box::new([0; 4096]),
+            with_ids,
+        }
+    }
+
     fn read(
         &mut self,
         path: &[u16],
-        mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
+        mut entry: impl FnMut(&[u16], EntryInfo) -> bool,
     ) -> io::Result<()> {
         debug_assert_eq!(path.last(), Some(&0));
         let handle = unsafe {
@@ -713,22 +903,32 @@ impl DirectoryReader {
         // Querying a directory in batches exposes both the attributes and allocated byte count.
         if let Ok(handle) = handle {
             let _guard = Handle(handle);
-            let filename_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            let mut ids = self.with_ids;
             let capacity = std::mem::size_of_val(self.buffer.as_ref());
             let start = self.buffer.as_mut_ptr().cast::<u8>();
             let mut first = true;
             loop {
-                let result = unsafe {
-                    GetFileInformationByHandleEx(
-                        handle,
-                        FileFullDirectoryInfo,
-                        start.cast(),
-                        capacity as u32,
+                let (class, filename_offset) = if ids {
+                    (
+                        FileIdBothDirectoryInfo,
+                        std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName),
                     )
+                } else {
+                    (
+                        FileFullDirectoryInfo,
+                        std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName),
+                    )
+                };
+                let result = unsafe {
+                    GetFileInformationByHandleEx(handle, class, start.cast(), capacity as u32)
                 };
                 if let Err(error) = result {
                     if error.code() == ERROR_NO_MORE_FILES.to_hresult() {
                         return Ok(());
+                    }
+                    if first && ids {
+                        ids = false;
+                        continue;
                     }
                     if first {
                         break;
@@ -741,7 +941,7 @@ impl DirectoryReader {
                     if offset + filename_offset > capacity || !offset.is_multiple_of(8) {
                         return Err(io::Error::other("Invalid directory metadata"));
                     }
-                    // FILE_FULL_DIR_INFO ends with a variable-length UTF-16 name.
+                    // Both directory classes share the fields through FileNameLength.
                     let record = unsafe { start.add(offset).cast::<FILE_FULL_DIR_INFO>() };
                     let next = unsafe { (*record).NextEntryOffset as usize };
                     let len = unsafe { (*record).FileNameLength as usize };
@@ -757,15 +957,17 @@ impl DirectoryReader {
                             len / 2,
                         )
                     };
-                    if name != [46]
-                        && name != [46, 46]
-                        && !entry(
-                            name,
-                            unsafe { (*record).FileAttributes },
-                            unsafe { (*record).AllocationSize }.max(0) as u64,
-                            false,
-                        )
-                    {
+                    let info = EntryInfo {
+                        attr: unsafe { (*record).FileAttributes },
+                        size: unsafe { (*record).AllocationSize }.max(0) as u64,
+                        approximate: false,
+                        reference: if ids {
+                            unsafe { (*record.cast::<FILE_ID_BOTH_DIR_INFO>()).FileId as u64 }
+                        } else {
+                            0
+                        },
+                    };
+                    if name != [46] && name != [46, 46] && !entry(name, info) {
                         return Ok(());
                     }
                     if next == 0 {
@@ -779,10 +981,7 @@ impl DirectoryReader {
     }
 }
 
-fn read_fallback(
-    path: &[u16],
-    mut entry: impl FnMut(&[u16], u32, u64, bool) -> bool,
-) -> io::Result<()> {
+fn read_fallback(path: &[u16], mut entry: impl FnMut(&[u16], EntryInfo) -> bool) -> io::Result<()> {
     let mut pattern = path[..path.len() - 1].to_vec();
     if pattern.last() != Some(&SLASH) {
         pattern.push(SLASH);
@@ -813,7 +1012,13 @@ fn read_fallback(
             .unwrap_or(data.cFileName.len());
         let name = &data.cFileName[..len];
         let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
-        if name != [46] && name != [46, 46] && !entry(name, data.dwFileAttributes, size, true) {
+        let info = EntryInfo {
+            attr: data.dwFileAttributes,
+            size,
+            approximate: true,
+            reference: 0,
+        };
+        if name != [46] && name != [46, 46] && !entry(name, info) {
             return Ok(());
         }
         if let Err(error) = unsafe { FindNextFileW(handle, &mut data) } {
@@ -940,6 +1145,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set SCANNER_BENCH_PATH to an NTFS directory with a readable USN journal"]
+    fn benchmark_refresh() {
+        let path = PathBuf::from(std::env::var_os("SCANNER_BENCH_PATH").unwrap());
+        let control = control();
+        let start = Instant::now();
+        let mut tree = scan(path, &control, 1, true, |_, _| {}).unwrap();
+        println!(
+            "initial={:.3?} indexed={} files={} dirs={} bytes={}",
+            start.elapsed(),
+            tree.journal.is_some(),
+            tree.folder(0).files,
+            tree.folders.len(),
+            tree.folder(0).size
+        );
+        for _ in 0..3 {
+            let start = Instant::now();
+            tree = journal::refresh(&tree, &control, 1).expect("USN refresh unavailable");
+            println!(
+                "incremental={:.3?} files={} dirs={} bytes={}",
+                start.elapsed(),
+                tree.folder(0).files,
+                tree.folders.len(),
+                tree.folder(0).size
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "set SCANNER_BENCH_PATH to the directory to scan"]
     fn benchmark_scan() {
         let path = PathBuf::from(std::env::var_os("SCANNER_BENCH_PATH").unwrap());
@@ -1058,11 +1291,111 @@ mod tests {
         fixture.write("nested/new/second.bin", 16 * 1024);
         let id = tree.locate(&branch).unwrap();
         let changed = scan(branch, &control(), 1, false, |_, _| {}).unwrap();
-        tree.replace_branch(id, changed);
+        assert!(tree.replace_branch(id, changed, &control(), 1));
         assert!(tree.folder(0).size > initial_size);
         assert_eq!(tree.folder(0).files, 3);
         assert!(tree.files.iter().all(|file| file.name != "old.bin"));
         assert_eq!(tree.reachable(0).count(), 4);
+    }
+
+    #[test]
+    fn scan_remembers_both_evicted_and_rejected_files_for_later_refresh() {
+        let fixture = Fixture::create();
+        fixture.write("outside.bin", 4096);
+        fixture.write("empty.bin", 0);
+        let path = fixture.0.join("branch");
+        fs::create_dir(&path).unwrap();
+        let read = |p: &Path| scan(p.to_owned(), &control(), 1, false, |_, _| {}).unwrap();
+        let mut tree = read(&fixture.0);
+        let id = tree.locate(&path).unwrap();
+        let mut heap = BinaryHeap::new();
+        tree.rank_file(
+            &mut heap,
+            0,
+            4096,
+            &"outside.bin".encode_utf16().collect::<Vec<_>>(),
+        );
+        for i in 0..TOP_FILES {
+            tree.rank_file(
+                &mut heap,
+                id,
+                8192,
+                &i.to_string().encode_utf16().collect::<Vec<_>>(),
+            );
+        }
+        tree.rank_file(
+            &mut heap,
+            0,
+            0,
+            &"empty.bin".encode_utf16().collect::<Vec<_>>(),
+        );
+        tree.files = sorted_files(heap);
+        assert_eq!(tree.folder(0).max_omitted, 4096);
+        assert!(tree.replace_branch(id, read(&path), &control(), 1));
+        assert!(tree.files == read(&fixture.0).files);
+    }
+
+    #[test]
+    fn restores_omitted_files_even_when_the_merged_list_is_full() {
+        let fixture = Fixture::create();
+        fixture.write("keep.bin", 32 * 1024);
+        fixture.write("recover.bin", 8192);
+        fixture.write("empty.bin", 0);
+        let path = fixture.0.join("branch");
+        fs::create_dir(&path).unwrap();
+        let read = |p: &Path| scan(p.to_owned(), &control(), 1, false, |_, _| {}).unwrap();
+        let mut tree = read(&fixture.0);
+        let id = tree.locate(&path).unwrap();
+
+        // Fill a branch snapshot in memory so the test only needs three disk files.
+        let branch = |size| {
+            let mut t = read(&path);
+            let mut heap = BinaryHeap::new();
+            for i in 0..TOP_FILES {
+                let name: Vec<_> = format!("{i}.bin").encode_utf16().collect();
+                t.rank_file(&mut heap, 0, size, &name);
+            }
+            t.files = sorted_files(heap);
+            t.folders[0].files = TOP_FILES as u64;
+            t.folders[0].direct = size * TOP_FILES as u64;
+            t.total_sizes();
+            t
+        };
+        assert!(tree.replace_branch(id, branch(16384), &control(), 1));
+        assert_eq!(tree.files.len(), TOP_FILES);
+        assert_eq!(tree.files.iter().filter(|f| f.parent == 0).count(), 1);
+        assert!(tree.replace_branch(id, branch(4096), &control(), 1));
+        assert_eq!(tree.files.len(), TOP_FILES);
+        assert_eq!(tree.files[0].name, "keep.bin");
+        assert_eq!(tree.files[1].name, "recover.bin");
+        assert_eq!(tree.files.iter().filter(|f| f.parent == 0).count(), 2);
+        assert!(tree.replace_branch(id, read(&path), &control(), 1));
+        assert!(tree.files == read(&fixture.0).files);
+        assert!(!tree.folder(0).has_omitted);
+    }
+
+    #[test]
+    fn branch_flags_survive_compaction_and_clear_only_after_both_branches_are_clean() {
+        let fixture = Fixture::create();
+        fixture.write("a/old/sub/data", 4096);
+        fixture.write("b/data", 4096);
+        let read = |p: &Path| scan(p.to_owned(), &control(), 1, false, |_, _| {}).unwrap();
+        let mut tree = read(&fixture.0);
+        for name in ["a/old", "b"] {
+            let id = tree.locate(&fixture.0.join(name)).unwrap();
+            tree.folders[id as usize].state = State::Unreadable;
+            tree.folders[id as usize].approximate = true;
+        }
+        tree.incomplete = true;
+        tree.approximate = true;
+        for (name, expected) in [("a", true), ("b", false)] {
+            let path = fixture.0.join(name);
+            let id = tree.locate(&path).unwrap();
+            assert!(tree.replace_branch(id, read(&path), &control(), 1));
+            assert_eq!(tree.incomplete, expected);
+            assert_eq!(tree.approximate, expected);
+            assert_eq!(tree.detached, 0);
+        }
     }
 
     #[test]
