@@ -639,15 +639,22 @@ impl App {
         }
     }
 
-    pub fn hovered_button(&self) -> Option<&Hit> {
-        if self.menu.is_some() || self.press.is_some() {
+    pub fn hovered_tooltip(&self) -> Option<(Rect, &str)> {
+        if self.press.is_some() {
             return None;
+        }
+        let (x, y) = self.mouse;
+        if let Some(menu) = &self.menu {
+            let index = view::menu_hit(menu, self.width, self.height, x, y)?;
+            let item = &menu.items[index];
+            let row = view::menu_row(view::menu_rect(menu, self.width, self.height), index);
+            return Some((row, self.menu_tooltip(item)));
         }
         self.hits
             .iter()
             .rev()
-            .find(|hit| hit.rect.contains(self.mouse.0, self.mouse.1))
-            .filter(|hit| hit.tooltip.is_some())
+            .find(|hit| hit.rect.contains(x, y))
+            .and_then(|hit| hit.tooltip.map(|text| (hit.rect, text)))
     }
 
     fn ready(&mut self) {
@@ -1171,6 +1178,7 @@ impl App {
     }
 
     fn show_menu(&mut self, x: f32, y: f32, items: Vec<(String, Action, bool)>) {
+        self.tooltip = None;
         self.menu = Some(Menu {
             x,
             y,
@@ -1186,6 +1194,139 @@ impl App {
         });
     }
 
+    fn menu_tooltip<'a>(&self, item: &'a MenuItem) -> &'a str {
+        use Action::*;
+        match &item.action {
+            Theme => self.t(
+                "Переключить оформление окна",
+                "Switch the window appearance",
+            ),
+            Color => self.t(
+                "Изменить раскраску секторов диаграммы",
+                "Change how chart sectors are colored",
+            ),
+            Folders => self.t(
+                "Открыть список папок и файлов",
+                "Open the list of folders and files",
+            ),
+            Changes => self.t(
+                "Показать изменения размеров после сканирования",
+                "Show size changes after scanning",
+            ),
+            Export => self.t(
+                "Сохранить результаты сканирования в CSV",
+                "Save scan results to a CSV file",
+            ),
+            ExplorerIntegration => self.t(
+                "Включить или отключить команду Scanner RS в Проводнике",
+                "Add or remove the Scanner RS command in Explorer",
+            ),
+            Pause => self.t(
+                "Приостановить или продолжить текущий обход",
+                "Pause or resume the current scan",
+            ),
+            Cancel => self.t("Остановить текущее сканирование", "Stop the current scan"),
+            Enter(_) => self.t(
+                "Показать содержимое папки на диаграмме",
+                "Show this folder’s contents in the chart",
+            ),
+            ToggleHidden(_) => self.t(
+                "Изменить видимость содержимого папки на диаграмме",
+                "Toggle this folder’s contents in the chart",
+            ),
+            Rescan(_) => self.t(
+                "Просканировать папку и сравнить размеры",
+                "Rescan this folder and compare sizes",
+            ),
+            Open(_) => self.t("Открыть объект в Windows", "Open this item in Windows"),
+            Reveal(_) => self.t(
+                "Открыть расположение объекта в Проводнике",
+                "Open this item’s location in Explorer",
+            ),
+            Copy(_) => self.t(
+                "Скопировать полный путь в буфер обмена",
+                "Copy the full path to the clipboard",
+            ),
+            Properties(_) => self.t(
+                "Открыть окно свойств Windows для объекта",
+                "Open Windows properties for this item",
+            ),
+            Uninstall(_) => self.t(
+                "Запустить удаление выбранной программы",
+                "Start uninstalling the selected program",
+            ),
+            Recycle(_) => self.t(
+                "Отправить объект в корзину после подтверждения",
+                "Send this item to the Recycle Bin after confirmation",
+            ),
+            Delete(_) => self.t(
+                "Безвозвратно удалить объект после подтверждения",
+                "Permanently delete this item after confirmation",
+            ),
+            ToggleSummary(_) => self.t(
+                "Изменить видимость диска в общем обзоре",
+                "Toggle this drive’s visibility in the overview",
+            ),
+            Drive(_) => self.t(
+                "Показать результаты диска или начать сканирование",
+                "Show drive results or start a scan",
+            ),
+            Bin => self.t(
+                "Показать содержимое корзины в Проводнике",
+                "Show the Recycle Bin contents in Explorer",
+            ),
+            EmptyBin => self.t(
+                "Безвозвратно удалить содержимое корзины после подтверждения",
+                "Permanently delete the Recycle Bin contents after confirmation",
+            ),
+            _ => &item.text,
+        }
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu.take().is_some() {
+            self.tooltip = None;
+            self.invalidate();
+        }
+    }
+
+    fn close_popup_panel(&mut self) -> bool {
+        if !matches!(
+            self.panel,
+            Some(Panel::Files | Panel::Folders | Panel::Changes)
+        ) {
+            return false;
+        }
+        self.panel = None;
+        self.refresh_rows();
+        self.tooltip = None;
+        self.invalidate();
+        true
+    }
+
+    fn click_outside_popup(&mut self, x: f32, y: f32) -> bool {
+        let had_menu = self.menu.is_some();
+        if let Some(menu) = &self.menu {
+            if view::menu_rect(menu, self.width, self.height).contains(x, y) {
+                return false;
+            }
+            self.close_menu();
+        }
+        let closed_panel =
+            !view::panel_rect(self.width, self.height).contains(x, y) && self.close_popup_panel();
+        had_menu || closed_panel
+    }
+
+    pub fn drive_excluded(&self, index: usize) -> bool {
+        self.drives
+            .get(index)
+            .is_some_and(|drive| self.excluded.contains(&drive.root))
+    }
+
+    pub fn contents_hidden(&self, path: &Path) -> bool {
+        self.hidden.contains(path)
+    }
+
     fn context(&mut self, path: PathBuf, x: f32, y: f32) {
         use Action::*;
         let folder = self
@@ -1195,7 +1336,7 @@ impl App {
         let regular = folder.is_some_and(|item| item.state != State::Link);
         let mut items = Vec::new();
         if regular {
-            let toggle = if self.hidden.contains(&path) {
+            let toggle = if self.contents_hidden(&path) {
                 self.t("Показать содержимое", "Show contents")
             } else {
                 self.t("Скрыть содержимое", "Hide contents")
@@ -1584,8 +1725,8 @@ impl App {
             Programs => self.error(shell::launch(
                 self.hwnd,
                 "open",
-                Path::new("appwiz.cpl"),
-                "",
+                Path::new("control.exe"),
+                "/name Microsoft.ProgramsAndFeatures",
                 false,
             )),
             Bin => self.error(shell::launch(
@@ -1717,11 +1858,14 @@ impl App {
     }
 
     fn left(&mut self, x: f32, y: f32) {
-        if let Some(menu) = self.menu.take() {
-            if let Some(index) = view::menu_hit(&menu, self.width, self.height, x, y) {
-                self.act(menu.items[index].action.clone());
+        if let Some(menu) = &self.menu {
+            if let Some(index) = view::menu_hit(menu, self.width, self.height, x, y) {
+                let action = menu.items[index].action.clone();
+                self.close_menu();
+                self.act(action);
+            } else {
+                self.click_outside_popup(x, y);
             }
-            self.invalidate();
             return;
         }
         if let Some(hit) = self.hits.iter().rev().find(|hit| hit.rect.contains(x, y)) {
@@ -1760,10 +1904,14 @@ impl App {
     fn right(&mut self, x: f32, y: f32) {
         use Action::*;
         self.mouse = (x, y);
+        if self.click_outside_popup(x, y) || self.menu.is_some() {
+            self.invalidate();
+            return;
+        }
         if let Some(hit) = self.hits.iter().rev().find(|hit| hit.rect.contains(x, y)) {
             match &hit.action {
                 Drive(index) => {
-                    let label = if self.excluded.contains(&self.drives[*index].root) {
+                    let label = if self.drive_excluded(*index) {
                         self.t("Включить в обзор", "Include in overview")
                     } else {
                         self.t("Исключить из обзора", "Exclude from overview")
@@ -1838,6 +1986,7 @@ impl App {
             return true;
         }
         if let Some(menu) = &mut self.menu {
+            self.tooltip = None;
             if key == VK_ESCAPE.0 {
                 self.menu = None;
             } else if key == VK_DOWN.0 {
@@ -2022,6 +2171,13 @@ impl App {
             let _ = ScreenToClient(self.hwnd, &mut point);
         }
         let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| view::menu_rect(menu, self.width, self.height).contains(x, y))
+        {
+            return LRESULT(HTCLIENT as isize);
+        }
         if !unsafe { IsZoomed(self.hwnd) }.as_bool() {
             let (left, right, top, bottom) = (
                 x < 6.0,
@@ -2168,8 +2324,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if app.tooltip.take().is_some() {
                     app.invalidate();
                 }
-                app.press = Some(app.point(l));
-                app.mouse = app.point(l);
+                let (x, y) = app.point(l);
+                app.mouse = (x, y);
+                if app.click_outside_popup(x, y) {
+                    return Some(LRESULT(0));
+                }
+                app.press = Some((x, y));
                 app.dragged = false;
                 unsafe {
                     SetCapture(hwnd);
@@ -2177,13 +2337,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let was_pressed = app.press.take().is_some();
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                if was_pressed && !app.dragged {
-                    let (x, y) = app.point(l);
-                    app.left(x, y);
+                if app.press.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if !app.dragged {
+                        let (x, y) = app.point(l);
+                        app.left(x, y);
+                    }
                 }
                 LRESULT(0)
             }
@@ -2197,7 +2358,35 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 app.right(x, y);
                 LRESULT(0)
             }
+            WM_MBUTTONDOWN => {
+                let (x, y) = app.point(l);
+                app.click_outside_popup(x, y);
+                return None;
+            }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => {
+                app.close_menu();
+                app.close_popup_panel();
+                return None;
+            }
+            WM_ACTIVATE if (w.0 & 0xffff) == WA_INACTIVE as usize => {
+                app.close_menu();
+                app.close_popup_panel();
+                return None;
+            }
             WM_XBUTTONUP | WM_NCXBUTTONUP => {
+                if msg == WM_NCXBUTTONUP {
+                    let closed_panel = app.close_popup_panel();
+                    if closed_panel || app.menu.is_some() {
+                        app.close_menu();
+                        return Some(LRESULT(1));
+                    }
+                }
+                if msg == WM_XBUTTONUP {
+                    let (x, y) = app.point(l);
+                    if app.click_outside_popup(x, y) {
+                        return Some(LRESULT(1));
+                    }
+                }
                 let action = match (w.0 >> 16) as u16 {
                     XBUTTON1 => Action::Back,
                     XBUTTON2 => Action::Forward,
@@ -2239,7 +2428,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     app.mouse = (x, y);
                     app.invalidate();
                 }
-                let target = app.hovered_button().map(|hit| hit.rect);
+                let target = app.hovered_tooltip().map(|(rect, _)| rect);
                 if app.tooltip != target {
                     app.tooltip = None;
                 }
@@ -2259,7 +2448,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_MOUSEHOVER => {
                 app.mouse = app.point(l);
-                app.tooltip = app.hovered_button().map(|hit| hit.rect);
+                app.tooltip = app.hovered_tooltip().map(|(rect, _)| rect);
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2267,6 +2456,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 app.mouse = (-1.0, -1.0);
                 app.tooltip = None;
                 app.hover_sector = None;
+                if let Some(menu) = &mut app.menu {
+                    menu.hover = None;
+                }
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2334,6 +2526,101 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn list_panels_close_on_an_outside_click() {
+        assert_panel_closes_on_an_outside_click(Action::TogglePanel, Panel::Files);
+        assert_panel_closes_on_an_outside_click(Action::Folders, Panel::Folders);
+        assert_panel_closes_on_an_outside_click(Action::Changes, Panel::Changes);
+    }
+
+    fn assert_panel_closes_on_an_outside_click(action: Action, panel: Panel) {
+        let hwnd = HWND(-2isize as *mut _);
+        let mut app = App::new(hwnd, None);
+        app.width = 800.0;
+        app.height = 600.0;
+        if matches!(action, Action::TogglePanel) {
+            app.act(action);
+        } else {
+            app.act(Action::Settings);
+            let menu = app.menu.as_ref().unwrap();
+            let choice = std::mem::discriminant(&action);
+            let index = menu
+                .items
+                .iter()
+                .position(|item| std::mem::discriminant(&item.action) == choice)
+                .unwrap();
+            let bounds = view::menu_rect(menu, app.width, app.height);
+            let (x, y) = view::menu_row(bounds, index).center();
+            app.left(x, y);
+        }
+        let (x, y) = view::panel_rect(app.width, app.height).center();
+        assert!(!app.click_outside_popup(x, y));
+        assert!(app.panel == Some(panel));
+
+        app.hits.push(Hit {
+            rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+            action: Action::TogglePanel,
+            tooltip: None,
+        });
+        APP.with(|state| *state.borrow_mut() = Some(app));
+        let outside = LPARAM((20 << 16) | 20);
+        unsafe {
+            procedure(hwnd, WM_LBUTTONDOWN, WPARAM(0), outside);
+        }
+        APP.with(|state| assert!(state.borrow().as_ref().unwrap().panel.is_none()));
+        unsafe {
+            procedure(hwnd, WM_LBUTTONUP, WPARAM(0), outside);
+        }
+        let app = APP.with(|state| state.borrow_mut().take()).unwrap();
+        assert!(app.panel.is_none());
+    }
+
+    #[test]
+    fn menu_tooltip_targets_the_row_and_an_outside_click_is_consumed() {
+        let hwnd = HWND(-2isize as *mut _);
+        let mut app = App::new(hwnd, None);
+        app.width = 800.0;
+        app.height = 600.0;
+        app.settings();
+        let menu = app.menu.as_ref().unwrap();
+        let bounds = view::menu_rect(menu, app.width, app.height);
+        let row = view::menu_row(bounds, 0);
+        app.mouse = row.center();
+        assert_eq!(
+            app.hovered_tooltip(),
+            Some((
+                row,
+                app.t(
+                    "Переключить оформление окна",
+                    "Switch the window appearance"
+                )
+            ))
+        );
+        app.mouse = (bounds.x + 2.0, bounds.y + 2.0);
+        assert!(app.hovered_tooltip().is_none());
+        assert!(!app.click_outside_popup(app.mouse.0, app.mouse.1));
+
+        app.tooltip = Some(row);
+        app.hits.push(Hit {
+            rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+            action: Action::Search,
+            tooltip: None,
+        });
+        APP.with(|state| *state.borrow_mut() = Some(app));
+        let outside = LPARAM((20 << 16) | 20);
+        unsafe {
+            procedure(hwnd, WM_LBUTTONDOWN, WPARAM(0), outside);
+        }
+        APP.with(|state| assert!(state.borrow().as_ref().unwrap().menu.is_none()));
+        unsafe {
+            procedure(hwnd, WM_LBUTTONUP, WPARAM(0), outside);
+        }
+        let app = APP.with(|state| state.borrow_mut().take()).unwrap();
+        assert!(app.menu.is_none());
+        assert!(app.tooltip.is_none());
+        assert!(!app.search);
+    }
 
     fn scanned(path: &Path) -> App {
         let mut app = App::new(HWND(-2isize as *mut _), None);

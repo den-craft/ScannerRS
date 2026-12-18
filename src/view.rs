@@ -148,9 +148,8 @@ pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
     status(app, g, theme);
     if let Some(menu) = &app.menu {
         draw_menu(app, g, theme, menu);
-    } else {
-        draw_button_tooltip(app, g, theme);
     }
+    draw_tooltip(app, g, theme);
     g.outline(
         Rect::new(0.5, 0.5, app.width - 1.0, app.height - 1.0),
         11.0,
@@ -202,28 +201,42 @@ fn add_hit(app: &mut App, rect: Rect, action: Action) {
     });
 }
 
-fn draw_button_tooltip(app: &App, g: &mut Graphics, theme: Theme) {
-    let Some(hit) = app
-        .hovered_button()
-        .filter(|hit| Some(hit.rect) == app.tooltip)
+fn draw_tooltip(app: &App, g: &mut Graphics, theme: Theme) {
+    let Some((anchor, text)) = app
+        .hovered_tooltip()
+        .filter(|(rect, _)| Some(*rect) == app.tooltip)
     else {
-        return;
-    };
-    let Some(text) = hit.tooltip else {
         return;
     };
     let style = Text::normal(13);
     let width = (g.measure(text, style) + 20.0).min(app.width - 12.0);
     let height = 28.0;
     let right_limit = (app.width - width - 6.0).max(6.0);
-    let x = (hit.rect.center().0 - width * 0.5).clamp(6.0, right_limit);
-    let below = hit.rect.bottom() + 6.0;
-    let y = if below + height <= app.height - 6.0 {
-        below
+    let bottom_limit = (app.height - height - 6.0).max(6.0);
+    let centered = (anchor.center().0 - width * 0.5).clamp(6.0, right_limit);
+    let below = anchor.bottom() + 6.0;
+    let above = anchor.y - height - 6.0;
+    let y = if below <= bottom_limit { below } else { above };
+    let (x, y) = if let Some(menu) = &app.menu {
+        let menu = menu_rect(menu, app.width, app.height);
+        let right = menu.x + menu.w + 8.0;
+        let left = menu.x - width - 8.0;
+        let aligned = (anchor.center().1 - height * 0.5).clamp(6.0, bottom_limit);
+        if right <= right_limit {
+            (right, aligned)
+        } else if left >= 6.0 {
+            (left, aligned)
+        } else if menu.bottom() + 6.0 <= bottom_limit {
+            (centered, menu.bottom() + 6.0)
+        } else if menu.y - height - 6.0 >= 6.0 {
+            (centered, menu.y - height - 6.0)
+        } else {
+            (centered, y)
+        }
     } else {
-        hit.rect.y - height - 6.0
+        (centered, y)
     };
-    let rect = Rect::new(x, y, width, height);
+    let rect = Rect::new(x, y.clamp(6.0, bottom_limit), width, height);
     g.round(rect, 6.0, theme.panel);
     g.outline(rect, 6.0, theme.border);
     g.text(text, rect.inset(6.0), style.center(), theme.text);
@@ -1319,14 +1332,6 @@ fn status(app: &App, g: &mut Graphics, t: Theme) {
     } else if let Some(tree) = &app.tree {
         if tree.folder(app.focus).state == State::Unreadable {
             (app.t("Нет доступа к папке", "Folder unavailable"), false)
-        } else if tree.incomplete {
-            (
-                app.t(
-                    "Сканирование завершено · есть пропуски",
-                    "Scan complete · some entries skipped",
-                ),
-                true,
-            )
         } else if tree.approximate {
             (
                 app.t(
@@ -1395,9 +1400,9 @@ fn status(app: &App, g: &mut Graphics, t: Theme) {
     );
 }
 
-fn menu_rect(menu: &Menu, width: f32, height: f32) -> Rect {
+pub fn menu_rect(menu: &Menu, width: f32, height: f32) -> Rect {
     let w = if menu.items.iter().any(|item| item.text.chars().count() > 35) {
-        345.0
+        370.0
     } else {
         278.0
     };
@@ -1410,8 +1415,18 @@ fn menu_rect(menu: &Menu, width: f32, height: f32) -> Rect {
     )
 }
 
+pub fn menu_row(menu: Rect, index: usize) -> Rect {
+    Rect::new(
+        menu.x + 5.0,
+        menu.y + 5.0 + index as f32 * MENU_ROW,
+        menu.w - 10.0,
+        MENU_ROW,
+    )
+}
+
 pub fn menu_hit(menu: &Menu, width: f32, height: f32, x: f32, y: f32) -> Option<usize> {
-    let r = menu_rect(menu, width, height).inset(5.0);
+    let mut r = menu_row(menu_rect(menu, width, height), 0);
+    r.h = menu.items.len() as f32 * MENU_ROW;
     if !r.contains(x, y) {
         return None;
     }
@@ -1429,19 +1444,48 @@ fn draw_menu(app: &App, g: &mut Graphics, t: Theme, menu: &Menu) {
     g.round(r, 9.0, t.panel);
     g.outline(r, 9.0, t.border);
     for (index, item) in menu.items.iter().enumerate() {
-        let row = Rect::new(
-            r.x + 5.0,
-            r.y + 5.0 + index as f32 * MENU_ROW,
-            r.w - 10.0,
-            MENU_ROW,
-        );
+        let row = menu_row(r, index);
         if menu.hover == Some(index) {
             g.round(row, 5.0, t.raised);
         }
         let color = if item.danger { t.danger } else { t.text };
+        let icon = match &item.action {
+            Action::Theme if app.light => Some("moon"),
+            Action::Theme => Some("sun"),
+            Action::Color => Some("palette"),
+            Action::Folders => Some("folder"),
+            Action::Changes => Some("trend-up"),
+            Action::Export => Some("export"),
+            Action::ExplorerIntegration => Some("explorer"),
+            Action::Pause if app.control.paused.load(Relaxed) => Some("play"),
+            Action::Pause => Some("pause"),
+            Action::Cancel => Some("stop"),
+            Action::Enter(_) => Some("pie-chart"),
+            Action::ToggleHidden(path) if app.contents_hidden(path) => Some("eye"),
+            Action::ToggleHidden(_) => Some("eye-off"),
+            Action::Rescan(_) => Some("refresh"),
+            Action::Open(_) => Some("external-link"),
+            Action::Reveal(_) => Some("explorer"),
+            Action::Copy(_) => Some("copy"),
+            Action::Properties(_) => Some("info"),
+            Action::Uninstall(_) => Some("app-remove"),
+            Action::Recycle(_) => Some("trash"),
+            Action::Delete(_) => Some("trash-delete"),
+            Action::ToggleSummary(index) if app.drive_excluded(*index) => Some("eye"),
+            Action::ToggleSummary(_) => Some("eye-off"),
+            Action::Drive(_) => Some("drive"),
+            Action::Bin => Some("trash"),
+            Action::EmptyBin => Some("trash-delete"),
+            _ => None,
+        };
+        let mut text_x = row.x + 10.0;
+        if let Some(icon) = icon {
+            g.icon(icon, row.x + 18.0, row.center().1, color);
+            text_x = row.x + 35.0;
+        }
         g.text(
             &item.text,
-            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
+            Rect::new(text_x, row.y, row.x + row.w - text_x - 10.0, row.h),
             Text::normal(14),
             color,
         );
