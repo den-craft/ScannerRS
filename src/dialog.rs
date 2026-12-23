@@ -3,6 +3,7 @@ use crate::graphics::{Graphics, Text};
 use crate::update::{self, Notes, Release};
 use crate::view::{self, Theme};
 use crate::wide;
+use crate::window::{configure_window_frame, extend_window_frame};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -270,7 +271,7 @@ impl Parent {
                 WS_EX_TOOLWINDOW,
                 CLASS,
                 PCWSTR(wide(title).as_ptr()),
-                WS_POPUP | WS_CLIPCHILDREN,
+                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,
@@ -280,6 +281,7 @@ impl Parent {
                 Some(instance.into()),
                 None,
             )?;
+            configure_window_frame(hwnd);
             let mut window = Window {
                 hwnd,
                 owner: self.hwnd,
@@ -445,14 +447,6 @@ impl Window {
             let new_font = self.font.is_invalid() || self.dpi != dpi;
             self.size = size;
             self.dpi = dpi;
-            if !view::native_rounding(self.hwnd) {
-                let radius = (23.0 * self.scale()) as i32;
-                let region =
-                    CreateRoundRectRgn(0, 0, bounds.right + 1, bounds.bottom + 1, radius, radius);
-                if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                    let _ = DeleteObject(HGDIOBJ(region.0));
-                }
-            }
             if new_font && !self.path_edit.is_invalid() {
                 let mut font = LOGFONTW {
                     lfHeight: -(15.0 * self.scale()).round() as i32,
@@ -696,7 +690,7 @@ impl Window {
             let danger = matches!(&self.content, Content::Confirm { danger: true, .. });
             self.button(g, t, self.footer(true), verb, Target::Primary, danger);
         }
-        g.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 11.0, t.border);
+        g.outline(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 0.0, t.border);
     }
 
     fn button(
@@ -1217,6 +1211,15 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_NCCALCSIZE {
+        return LRESULT(0);
+    }
+    if message == WM_DWMCOMPOSITIONCHANGED {
+        extend_window_frame(hwnd);
+    }
+    if message == WM_NCACTIVATE {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, LPARAM(-1)) };
+    }
     if message == WM_ERASEBKGND {
         return LRESULT(1);
     }

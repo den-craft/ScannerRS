@@ -4,9 +4,7 @@ use crate::graphics::{Color, Graphics, Text, mix};
 use crate::window::{Action, App, Hit, Menu, Panel, Rail};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
-use windows::Win32::Graphics::Dwm::*;
 use windows::core::Result;
 
 const TITLE: f32 = 41.0;
@@ -114,19 +112,6 @@ pub fn save_theme(light: bool) {
     }
 }
 
-pub fn native_rounding(hwnd: HWND) -> bool {
-    let preference = DWM_WINDOW_CORNER_PREFERENCE(2);
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            4,
-        )
-        .is_ok()
-    }
-}
-
 pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
     let theme = Theme::new(app.light);
     app.hits.clear();
@@ -152,7 +137,7 @@ pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
     draw_tooltip(app, g, theme);
     g.outline(
         Rect::new(0.5, 0.5, app.width - 1.0, app.height - 1.0),
-        11.0,
+        0.0,
         theme.border,
     );
     g.end()

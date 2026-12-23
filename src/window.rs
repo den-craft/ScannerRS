@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -187,7 +187,6 @@ pub struct App {
     start: Option<PathBuf>,
     resume_summary: bool,
     details: u64,
-    resize_region: (i32, i32, bool),
     press: Option<(f32, f32)>,
     dragged: bool,
 }
@@ -395,6 +394,7 @@ pub fn run(startup: update::Startup) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
+        configure_window_frame(hwnd);
         APP.with_borrow_mut(|app| {
             let mut state = App::new(hwnd, startup.path);
             if let Some(folder) = startup.validation {
@@ -407,21 +407,6 @@ pub fn run(startup: update::Startup) -> Result<()> {
             *app = Some(state);
         });
         APP.with_borrow_mut(|app| app.as_mut().unwrap().resize());
-        let preference = DWM_WINDOW_CORNER_PREFERENCE(2);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            4,
-        );
-        let border = DWMWA_COLOR_NONE;
-        // Windows 11 can hide the system border while retaining rounded corners.
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&border as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         PostMessageW(Some(hwnd), BEGIN, WPARAM(0), LPARAM(0))?;
         let mut message = MSG::default();
@@ -519,7 +504,6 @@ impl App {
             start,
             resume_summary: false,
             details: 0,
-            resize_region: (0, 0, false),
             press: None,
             dragged: false,
         }
@@ -2097,33 +2081,6 @@ impl App {
             {
                 self.gfx = None;
             }
-            if !view::native_rounding(self.hwnd) {
-                let mut frame = RECT::default();
-                let _ = GetWindowRect(self.hwnd, &mut frame);
-                let zoomed = IsZoomed(self.hwnd).as_bool();
-                let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-                if self.resize_region != (width, height, zoomed) {
-                    self.resize_region = (width, height, zoomed);
-                    let radius = 23 * self.dpi as i32 / 96;
-                    let region = if zoomed {
-                        None
-                    } else {
-                        Some(CreateRoundRectRgn(
-                            0,
-                            0,
-                            width + 1,
-                            height + 1,
-                            radius,
-                            radius,
-                        ))
-                    };
-                    if SetWindowRgn(self.hwnd, region, true) == 0
-                        && let Some(region) = region
-                    {
-                        let _ = DeleteObject(HGDIOBJ(region.0));
-                    }
-                }
-            }
         }
         self.camera.clamp(self.chart);
         self.rebuild();
@@ -2230,6 +2187,37 @@ impl Rail {
     }
 }
 
+pub(crate) fn configure_window_frame(hwnd: HWND) {
+    let corners = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corners as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+    extend_window_frame(hwnd);
+}
+
+pub(crate) fn extend_window_frame(hwnd: HWND) {
+    // Keep a DWM frame for the shadow when WM_NCCALCSIZE removes the standard frame.
+    let margins = MARGINS {
+        cyBottomHeight: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCALCSIZE {
         if w.0 != 0 && unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -2247,6 +2235,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
         }
         return LRESULT(0);
+    }
+    if msg == WM_DWMCOMPOSITIONCHANGED {
+        extend_window_frame(hwnd);
     }
     if msg == WM_NCACTIVATE && !unsafe { IsIconic(hwnd) }.as_bool() {
         // Keep default activation handling without repainting the custom frame.
