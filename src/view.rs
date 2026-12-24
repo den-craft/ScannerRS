@@ -131,8 +131,10 @@ pub fn paint(app: &mut App, g: &mut Graphics) -> Result<()> {
         draw_panel(app, g, theme, panel);
     }
     status(app, g, theme);
-    if let Some(menu) = &app.menu {
-        draw_menu(app, g, theme, menu);
+    if let Some(menu) = &app.menu
+        && menu.popup.is_none()
+    {
+        draw_menu(app, g, theme, menu, menu_rect(menu, app.width, app.height));
     }
     draw_tooltip(app, g, theme);
     g.outline(
@@ -1419,15 +1421,9 @@ pub fn menu_hit(menu: &Menu, width: f32, height: f32, x: f32, y: f32) -> Option<
     (i < menu.items.len()).then_some(i)
 }
 
-fn draw_menu(app: &App, g: &mut Graphics, t: Theme, menu: &Menu) {
-    let r = menu_rect(menu, app.width, app.height);
-    g.round(
-        Rect::new(r.x + 3.0, r.y + 4.0, r.w, r.h),
-        9.0,
-        mix(t.background, 0, 0.31),
-    );
-    g.round(r, 9.0, t.panel);
-    g.outline(r, 9.0, t.border);
+pub(crate) fn draw_menu(app: &App, g: &mut Graphics, t: Theme, menu: &Menu, r: Rect) {
+    g.fill(r, t.panel);
+    g.outline(r.inset(0.5), 0.0, t.border);
     for (index, item) in menu.items.iter().enumerate() {
         let row = menu_row(r, index);
         if menu.hover == Some(index) {

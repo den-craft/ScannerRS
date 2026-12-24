@@ -2,6 +2,7 @@ use crate::chart::{self, Camera, Entry, Rect, Sector};
 use crate::disk::{self, Control, Drive, File, Progress, State, Tree};
 use crate::graphics::Graphics;
 use crate::{dialog, programs, shell, update, view};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -85,6 +86,126 @@ pub struct Menu {
     pub y: f32,
     pub items: Vec<MenuItem>,
     pub hover: Option<usize>,
+    pub(crate) popup: Option<MenuPopup>,
+}
+
+pub(crate) struct MenuPopup {
+    hwnd: HWND,
+    graphics: RefCell<Option<(Graphics, u32)>>,
+}
+
+impl MenuPopup {
+    fn new(owner: HWND) -> Result<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let class = w!("ScannerRS.Menu");
+            if GetClassInfoW(Some(instance.into()), class, &mut WNDCLASSW::default()).is_err()
+                && RegisterClassW(&WNDCLASSW {
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    lpfnWndProc: Some(menu_procedure),
+                    ..Default::default()
+                }) == 0
+            {
+                return Err(windows::core::Error::from_win32());
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                WS_POPUP | WS_THICKFRAME,
+                0,
+                0,
+                0,
+                0,
+                Some(owner),
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            configure_window_frame(hwnd);
+            Ok(Self {
+                hwnd,
+                graphics: RefCell::new(None),
+            })
+        }
+    }
+
+    fn update(&self, app: &App, menu: &Menu) {
+        let rect = view::menu_rect(menu, app.width, app.height);
+        let scale = app.dpi as f32 / 96.0;
+        let pixel = |value: f32| (value * scale).round() as i32;
+        let mut origin = POINT {
+            x: pixel(rect.x),
+            y: pixel(rect.y),
+        };
+        let width = (pixel((rect.x + rect.w).min(app.width)) - origin.x).max(1);
+        let height = (pixel(rect.bottom().min(app.height)) - origin.y).max(1);
+        unsafe {
+            if !ClientToScreen(app.hwnd, &mut origin).as_bool() {
+                return;
+            }
+            let mut current = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut current);
+            if current.right - current.left != width || current.bottom - current.top != height {
+                self.graphics.replace(None);
+            }
+            if current.left != origin.x
+                || current.top != origin.y
+                || current.right != origin.x + width
+                || current.bottom != origin.y + height
+                || !IsWindowVisible(self.hwnd).as_bool()
+            {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    origin.x,
+                    origin.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn paint(&self, app: &App, menu: &Menu) {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let (width, height) = (client.right.max(1) as u32, client.bottom.max(1) as u32);
+        let mut graphics = self.graphics.borrow_mut();
+        if graphics.as_ref().is_none_or(|(_, dpi)| *dpi != app.dpi) {
+            *graphics = Graphics::new(self.hwnd, width, height, app.dpi)
+                .ok()
+                .map(|g| (g, app.dpi));
+        }
+        if let Some((g, _)) = graphics.as_mut() {
+            let t = view::Theme::new(app.light);
+            let scale = 96.0 / app.dpi as f32;
+            g.begin(t.panel);
+            view::draw_menu(
+                app,
+                g,
+                t,
+                menu,
+                Rect::new(0.0, 0.0, width as f32 * scale, height as f32 * scale),
+            );
+            if g.end().is_err() {
+                *graphics = None;
+            }
+        }
+    }
+}
+
+impl Drop for MenuPopup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1175,6 +1296,7 @@ impl App {
                 })
                 .collect(),
             hover: None,
+            popup: MenuPopup::new(self.hwnd).ok(),
         });
     }
 
@@ -2116,6 +2238,11 @@ impl App {
         unsafe {
             let _ = EndPaint(self.hwnd, &ps);
         }
+        if let Some(menu) = &self.menu
+            && let Some(popup) = &menu.popup
+        {
+            popup.update(self, menu);
+        }
     }
 
     fn nonclient(&self, l: LPARAM) -> LRESULT {
@@ -2218,6 +2345,39 @@ pub(crate) fn extend_window_frame(hwnd: HWND) {
     }
 }
 
+unsafe extern "system" fn menu_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        // Keep mouse tracking and clicks in the owner, which also handles keyboard input.
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DWMCOMPOSITIONCHANGED => {
+            extend_window_frame(hwnd);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut ps) };
+            APP.with(|app| {
+                if let Ok(state) = app.try_borrow()
+                    && let Some(app) = state.as_ref()
+                    && let Some(menu) = &app.menu
+                    && let Some(popup) = &menu.popup
+                    && popup.hwnd == hwnd
+                {
+                    popup.paint(app, menu);
+                }
+            });
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCALCSIZE {
         if w.0 != 0 && unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -2277,6 +2437,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_NCHITTEST => app.nonclient(l),
+            WM_MOVE if app.menu.is_some() => {
+                app.invalidate();
+                return None;
+            }
             WM_SIZE => {
                 if w.0 != SIZE_MINIMIZED as usize {
                     app.resize();
