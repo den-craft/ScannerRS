@@ -2258,15 +2258,8 @@ impl Rail {
 }
 
 pub(crate) fn configure_window_frame(hwnd: HWND) {
-    let corners = DWMWCP_DONOTROUND;
     let border = DWMWA_COLOR_NONE;
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corners as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
