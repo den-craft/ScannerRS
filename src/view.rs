@@ -166,9 +166,11 @@ fn add_hit(app: &mut App, rect: Rect, action: Action) {
         Action::Minus => app.t("Уменьшить масштаб", "Zoom out"),
         Action::Plus => app.t("Увеличить масштаб", "Zoom in"),
         Action::Fit => app.t("Сбросить масштаб до 100%", "Reset zoom to 100%"),
+        Action::Pause if app.control.paused.load(Relaxed) => app.t("Продолжить", "Resume"),
+        Action::Pause => app.t("Пауза", "Pause"),
         Action::TogglePanel => app.t(
-            "Показать или скрыть крупные файлы",
-            "Show or hide largest files",
+            "Показать или скрыть список папок и файлов",
+            "Show or hide the list of folders and files",
         ),
         Action::Page(step) if step < 0 => app.t("Предыдущая страница", "Previous page"),
         Action::Page(_) => app.t("Следующая страница", "Next page"),
@@ -567,7 +569,7 @@ fn sidebar(app: &mut App, g: &mut Graphics, t: Theme) {
     );
 }
 
-fn sector_color(app: &App, sector: &Sector, theme: Theme) -> Color {
+fn sector_color(sector: &Sector, theme: Theme) -> Color {
     if sector.entry == Entry::Other {
         return mix(
             PALETTE[sector.hue % PALETTE.len()],
@@ -575,35 +577,12 @@ fn sector_color(app: &App, sector: &Sector, theme: Theme) -> Color {
             if sector.depth == 0 { 0.53 } else { 0.42 },
         );
     }
-    let hue = if app.by_type {
-        if matches!(sector.entry, Entry::Folder(_)) {
-            sector.hue
-        } else {
-            let (name, _) = app.entry_info(sector.entry);
-            match name
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "mp4" | "mkv" | "mov" | "avi" => 2,
-                "jpg" | "png" | "webp" | "jpeg" | "heic" => 3,
-                "zip" | "7z" | "rar" | "tar" => 4,
-                "exe" | "dll" | "msi" => 1,
-                "docx" | "pdf" | "txt" | "xlsx" => 0,
-                _ => 6,
-            }
-        }
-    } else {
-        sector.hue
-    };
     let brightness = if sector.depth == 0 {
         0.0
     } else {
         0.13 + (sector.depth as f32 * 0.067) + ((sector.a * 151.7).sin() + 1.0) * 0.039
     };
-    mix(PALETTE[hue % PALETTE.len()], 0xcdf9ff, brightness)
+    mix(PALETTE[sector.hue % PALETTE.len()], 0xcdf9ff, brightness)
 }
 
 fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
@@ -630,7 +609,7 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
         .filter(|s| !s.is_empty());
     let mut colors = Vec::with_capacity(app.sectors.len());
     for (i, sector) in app.sectors.iter().enumerate() {
-        let color = sector_color(app, sector, t);
+        let color = sector_color(sector, t);
         let highlight = app.hover_sector == Some(i)
             || chain.as_ref().is_some_and(|path| {
                 matches!(sector.entry, Entry::Folder(_))
@@ -698,7 +677,7 @@ fn draw_chart(app: &mut App, g: &mut Graphics, t: Theme) {
         }
     }
     let center = radius * CENTER;
-    if scanning {
+    if app.pending.is_some() {
         draw_scan_center(app, g, t, (cx, cy), center);
         g.unclip();
         return;
@@ -966,8 +945,21 @@ fn overlap(a: Rect, b: Rect) -> bool {
     a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
-fn draw_scan_center(app: &App, g: &mut Graphics, t: Theme, center: (f32, f32), radius: f32) {
-    let (cx, cy) = center;
+fn draw_scan_center(
+    app: &mut App,
+    g: &mut Graphics,
+    t: Theme,
+    (x, y): (f32, f32),
+    radius: f32,
+) -> Rect {
+    let paused = app.control.paused.load(Relaxed);
+    let bounds = app.chart.inset(8.0);
+    let radius = radius.max(56.0).min(bounds.w * 0.4).min(bounds.h * 0.25);
+    let cx = x.max(bounds.x + radius).min(bounds.right() - radius);
+    let cy = y
+        .max(bounds.y + radius)
+        .min(bounds.bottom() - radius - 64.0);
+    let center = (cx, cy);
     let outer = radius * 0.9;
     let inner = outer - (radius * 0.08).clamp(2.0, 6.0).min(outer * 0.3);
     let start = -std::f32::consts::FRAC_PI_2;
@@ -984,26 +976,29 @@ fn draw_scan_center(app: &App, g: &mut Graphics, t: Theme, center: (f32, f32), r
         g.shape(&arc, t.used_space);
     }
 
-    // Both text rows fit inside a square inscribed in the ring, with padding.
-    let side = inner * 1.26;
+    // Keep the text and button inside a padded square inscribed in the ring.
+    let side = inner * 1.36;
     let x = cx - side * 0.5;
     let headline = fraction.map_or_else(
         || disk::size(app.progress.bytes, app.ru),
         |fraction| format!("{:.0}%", fraction * 100.0),
     );
-    let title = if app.control.paused.load(Relaxed) {
+    let title = if paused {
         app.t("Пауза", "Paused")
     } else {
         app.t("Сканирование", "Scanning")
     };
-    let title_style = Text::normal((side * 0.16).clamp(9.0, 15.0) as u16).center();
-    let show_title = g.measure(title, title_style) + 2.0 <= side;
-    let headline_row = if show_title {
-        Rect::new(x, cy - side * 0.5, side, side * 0.62)
-    } else {
-        Rect::new(x, cy - side * 0.5, side, side)
-    };
-    let mut digits = (side * 0.38).clamp(12.0, 44.0) as u16;
+    let button_size = 24.0;
+    let title_height = (side * 0.2).clamp(14.0, 22.0);
+    let button_row = Rect::new(
+        cx - button_size * 0.5,
+        cy + side * 0.5 - button_size,
+        button_size,
+        button_size,
+    );
+    let title_row = Rect::new(x, button_row.y - title_height, side, title_height);
+    let headline_row = Rect::new(x, cy - side * 0.5, side, side - title_height - button_size);
+    let mut digits = (headline_row.h * 0.82).clamp(9.0, 44.0) as u16;
     while digits > 9 && g.measure(&headline, Text::strong(digits)) + 2.0 > side {
         digits -= 1;
     }
@@ -1015,29 +1010,36 @@ fn draw_scan_center(app: &App, g: &mut Graphics, t: Theme, center: (f32, f32), r
             t.text,
         );
     }
-    if show_title {
-        g.text(
-            title,
-            Rect::new(x, cy + side * 0.12, side, side * 0.32),
-            title_style,
-            t.muted,
-        );
+    let mut title_size = (title_height * 0.72) as u16;
+    while title_size > 9 && g.measure(title, Text::normal(title_size)) + 2.0 > side {
+        title_size -= 1;
     }
+    g.text(title, title_row, Text::normal(title_size).center(), t.muted);
+    button(
+        app,
+        g,
+        t,
+        button_row,
+        if paused { "play" } else { "pause" },
+        Action::Pause,
+    );
+    Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
 }
 
-fn scan_screen(app: &App, g: &mut Graphics, t: Theme) {
+fn scan_screen(app: &mut App, g: &mut Graphics, t: Theme) {
     let (cx, cy, radius) = app.camera.geometry(app.chart);
     let center = radius * CENTER;
     let width = app.chart.w.min(440.0);
     g.clip(app.chart);
-    draw_scan_center(app, g, t, (cx, cy), center);
+    let circle = draw_scan_center(app, g, t, (cx, cy), center);
+    let cx = circle.center().0;
     g.text(
         &format!(
             "{} {}",
             disk::number(app.progress.files),
             app.t("файлов", "files")
         ),
-        Rect::new(cx - width / 2.0, cy + center + 10.0, width, 25.0),
+        Rect::new(cx - width / 2.0, circle.bottom() + 6.0, width, 25.0),
         Text::normal(15).center(),
         t.muted,
     );
@@ -1048,7 +1050,7 @@ fn scan_screen(app: &App, g: &mut Graphics, t: Theme) {
     };
     g.text(
         &path.display().to_string(),
-        Rect::new(cx - width / 2.0, cy + center + 35.0, width, 23.0),
+        Rect::new(cx - width / 2.0, circle.bottom() + 31.0, width, 23.0),
         Text::normal(13).center(),
         t.muted,
     );
@@ -1108,11 +1110,11 @@ fn chart_controls(app: &mut App, g: &mut Graphics, t: Theme) {
     let y = app.height - STATUS - 48.0;
     let x = app.width - 146.0;
     let rail = Rail::new(app.width, app.height);
-    let files = Rect::new(rail.width + 17.0, y, 167.0, 34.0);
+    let files = Rect::new(rail.width + 17.0, y, 104.0, 34.0);
     g.round(
         files,
         8.0,
-        if app.panel == Some(Panel::Files) {
+        if app.panel == Some(Panel::Folders) {
             t.selected
         } else {
             t.title
@@ -1125,7 +1127,7 @@ fn chart_controls(app: &mut App, g: &mut Graphics, t: Theme) {
         t,
         files,
         "list",
-        app.t("Крупные файлы", "Largest files"),
+        app.t("Список", "List"),
         Action::TogglePanel,
     );
     let zoom = Rect::new(x, y, 132.0, 34.0);
@@ -1190,7 +1192,6 @@ fn draw_panel(app: &mut App, g: &mut Graphics, t: Theme, panel: Panel) {
     g.round(r, 10.0, t.panel);
     g.outline(r, 10.0, t.border);
     let header = match panel {
-        Panel::Files => app.t("Крупнейшие файлы", "Largest files"),
         Panel::Folders => app.t("Папки и файлы", "Folders and files"),
         Panel::Search => app.t("Результаты поиска", "Search results"),
         Panel::Changes => app.t("Что выросло?", "What grew?"),
@@ -1352,25 +1353,11 @@ fn status(app: &App, g: &mut Graphics, t: Theme) {
         .map(|tree| tree.folder(app.focus).files)
         .unwrap_or(app.progress.files);
     let tail = if let Some(drive) = app.drive() {
-        let disk_label = format!(
-            "{} {}",
+        format!(
+            "  |  {} {}",
             disk::size(drive.free, app.ru),
             app.t("свободно", "free")
-        );
-        let tree = app.tree.as_ref().unwrap();
-        let missing = drive
-            .total
-            .saturating_sub(drive.free)
-            .saturating_sub(tree.folder(0).size);
-        if missing >= 1024 * 1024 && app.width > 860.0 {
-            format!(
-                "  |  {} {}  |  {disk_label}",
-                disk::size(missing, app.ru),
-                app.t("не учтено", "unaccounted")
-            )
-        } else {
-            format!("  |  {disk_label}")
-        }
+        )
     } else {
         String::new()
     };
@@ -1433,14 +1420,9 @@ pub(crate) fn draw_menu(app: &App, g: &mut Graphics, t: Theme, menu: &Menu, r: R
         let icon = match &item.action {
             Action::Theme if app.light => Some("moon"),
             Action::Theme => Some("sun"),
-            Action::Color => Some("palette"),
-            Action::Folders => Some("folder"),
             Action::Changes => Some("trend-up"),
             Action::Export => Some("export"),
             Action::ExplorerIntegration => Some("explorer"),
-            Action::Pause if app.control.paused.load(Relaxed) => Some("play"),
-            Action::Pause => Some("pause"),
-            Action::Cancel => Some("stop"),
             Action::Enter(_) => Some("pie-chart"),
             Action::ToggleHidden(path) if app.contents_hidden(path) => Some("eye"),
             Action::ToggleHidden(_) => Some("eye-off"),

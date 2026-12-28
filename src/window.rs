@@ -64,10 +64,8 @@ pub enum Action {
     Pause,
     Cancel,
     Theme,
-    Color,
     Export,
     Changes,
-    Folders,
     ExplorerIntegration,
 }
 
@@ -239,7 +237,6 @@ impl Row {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
-    Files,
     Folders,
     Search,
     Changes,
@@ -259,7 +256,6 @@ pub struct App {
     pub height: f32,
     pub ru: bool,
     pub light: bool,
-    pub by_type: bool,
     pub drives: Vec<Drive>,
     pub drive_scroll: usize,
     pub excluded: HashSet<PathBuf>,
@@ -577,7 +573,6 @@ impl App {
             height: 0.0,
             ru: unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x19,
             light: view::saved_theme(),
-            by_type: false,
             drives: Vec::new(),
             drive_scroll: 0,
             excluded: HashSet::new(),
@@ -1219,37 +1214,35 @@ impl App {
             return;
         }
         let mut rows = Vec::new();
-        if panel == Panel::Folders || search {
-            let ids: Box<dyn Iterator<Item = u32>> = if search {
-                Box::new(tree.reachable(self.focus).skip(1))
-            } else {
-                Box::new(tree.children(self.focus))
-            };
-            for id in ids {
-                let name = tree.name(id);
-                if search && !name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                // Resolve paths only for visible rows, even for broad searches.
-                rows.push(Row {
-                    target: RowTarget::Folder(id),
-                    name,
-                    size: tree.folder(id).size,
-                    delta: None,
-                });
+        let ids: Box<dyn Iterator<Item = u32>> = if search {
+            Box::new(tree.reachable(self.focus).skip(1))
+        } else {
+            Box::new(tree.children(self.focus))
+        };
+        for id in ids {
+            let name = tree.name(id);
+            if search && !name.to_lowercase().contains(&needle) {
+                continue;
             }
+            // Resolve paths only for visible rows, even for broad searches.
+            rows.push(Row {
+                target: RowTarget::Folder(id),
+                name,
+                size: tree.folder(id).size,
+                delta: None,
+            });
         }
         let focused_path = tree.path(self.focus);
         let mut listed = HashSet::new();
-        if panel != Panel::Folders {
+        if search {
             for file in &tree.files {
                 let name = file.name.to_string_lossy();
-                if search && !name.to_lowercase().contains(&needle) {
+                if !name.to_lowercase().contains(&needle) {
                     continue;
                 }
                 let path = tree.file_path(file);
                 if path.starts_with(&focused_path) {
-                    if search && file.parent == self.focus {
+                    if file.parent == self.focus {
                         listed.insert(&file.name);
                     }
                     rows.push(Row {
@@ -1261,22 +1254,17 @@ impl App {
                 }
             }
         }
-        if panel == Panel::Folders || search {
-            for file in &self.local_files {
-                let name = file.name.to_string_lossy();
-                if search && !name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                if search && listed.contains(&file.name) {
-                    continue;
-                }
-                rows.push(Row {
-                    name: name.into_owned(),
-                    target: RowTarget::File(focused_path.join(&file.name)),
-                    size: file.size,
-                    delta: None,
-                });
+        for file in &self.local_files {
+            let name = file.name.to_string_lossy();
+            if search && (!name.to_lowercase().contains(&needle) || listed.contains(&file.name)) {
+                continue;
             }
+            rows.push(Row {
+                name: name.into_owned(),
+                target: RowTarget::File(focused_path.join(&file.name)),
+                size: file.size,
+                delta: None,
+            });
         }
         rows.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
         self.rows = rows;
@@ -1307,14 +1295,6 @@ impl App {
                 "Переключить оформление окна",
                 "Switch the window appearance",
             ),
-            Color => self.t(
-                "Изменить раскраску секторов диаграммы",
-                "Change how chart sectors are colored",
-            ),
-            Folders => self.t(
-                "Открыть список папок и файлов",
-                "Open the list of folders and files",
-            ),
             Changes => self.t(
                 "Показать изменения размеров после сканирования",
                 "Show size changes after scanning",
@@ -1327,11 +1307,6 @@ impl App {
                 "Включить или отключить команду Scanner RS в Проводнике",
                 "Add or remove the Scanner RS command in Explorer",
             ),
-            Pause => self.t(
-                "Приостановить или продолжить текущий обход",
-                "Pause or resume the current scan",
-            ),
-            Cancel => self.t("Остановить текущее сканирование", "Stop the current scan"),
             Enter(_) => self.t(
                 "Показать содержимое папки на диаграмме",
                 "Show this folder’s contents in the chart",
@@ -1397,10 +1372,7 @@ impl App {
     }
 
     fn close_popup_panel(&mut self) -> bool {
-        if !matches!(
-            self.panel,
-            Some(Panel::Files | Panel::Folders | Panel::Changes)
-        ) {
+        if !matches!(self.panel, Some(Panel::Folders | Panel::Changes)) {
             return false;
         }
         self.panel = None;
@@ -1523,19 +1495,8 @@ impl App {
         } else {
             self.t("Светлая тема", "Light theme")
         };
-        let palette = if self.by_type {
-            self.t("Цвет по папкам", "Color by folder")
-        } else {
-            self.t("Цвет по типам файлов", "Color by file type")
-        };
-        let mut options = vec![
+        let options = vec![
             (theme.into(), Theme, false),
-            (palette.into(), Color, false),
-            (
-                self.t("Папки и файлы", "Folders and files").into(),
-                Folders,
-                false,
-            ),
             (self.t("Что выросло?", "What grew?").into(), Changes, false),
             (self.t("Экспорт CSV…", "Export CSV…").into(), Export, false),
             (
@@ -1544,19 +1505,6 @@ impl App {
                 false,
             ),
         ];
-        if self.pending.is_some() {
-            let label = if self.control.paused.load(Relaxed) {
-                self.t("Продолжить обход", "Resume scan")
-            } else {
-                self.t("Пауза обхода", "Pause scan")
-            };
-            options.push((label.into(), Pause, false));
-            options.push((
-                self.t("Отменить сканирование", "Cancel scan").into(),
-                Cancel,
-                false,
-            ));
-        }
         self.show_menu(self.width - 300.0, 42.0, options);
     }
 
@@ -1887,8 +1835,7 @@ impl App {
                 self.camera = Camera::default();
                 self.rebuild();
             }
-            TogglePanel => self.set_panel(Panel::Files),
-            Folders => self.set_panel(Panel::Folders),
+            TogglePanel => self.set_panel(Panel::Folders),
             Page(delta) => {
                 let last = self.rows.len().saturating_sub(1) / view::page_size(self.height);
                 self.list_page = self
@@ -1929,10 +1876,6 @@ impl App {
                 self.light = !self.light;
                 view::save_theme(self.light);
                 dialog::theme_changed(self.hwnd, self.light);
-            }
-            Color => {
-                self.by_type = !self.by_type;
-                self.rebuild();
             }
             Export => self.browse(true),
             Changes => self.set_panel(Panel::Changes),
@@ -2684,8 +2627,7 @@ mod tests {
 
     #[test]
     fn list_panels_close_on_an_outside_click() {
-        assert_panel_closes_on_an_outside_click(Action::TogglePanel, Panel::Files);
-        assert_panel_closes_on_an_outside_click(Action::Folders, Panel::Folders);
+        assert_panel_closes_on_an_outside_click(Action::TogglePanel, Panel::Folders);
         assert_panel_closes_on_an_outside_click(Action::Changes, Panel::Changes);
     }
 

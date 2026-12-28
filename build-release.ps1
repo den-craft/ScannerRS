@@ -52,7 +52,7 @@ function New-ReleaseSignature {
     }
 }
 
-$root = Split-Path -Parent $PSScriptRoot
+$root = $PSScriptRoot
 $signingDir = Join-Path $env:LOCALAPPDATA 'ScannerRS\Signing'
 $minisign = (Get-Item -LiteralPath (Join-Path $signingDir 'bin\minisign.exe')).FullName
 $protectedKey = (Get-Item -LiteralPath (Join-Path $signingDir 'minisign.key.dpapi')).FullName
